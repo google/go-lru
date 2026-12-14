@@ -2313,3 +2313,519 @@ func TestDifferential_BinaryUTF8AndZeroWeightStorm(t *testing.T) {
 		require.Equal(t, slices.Collect(mapC.Keys()), slices.Collect(arenaC.Keys()))
 	})
 }
+
+func makeZeroWatermarkParityCaches(pressure *float64, retention float64) [3]lru.PressureAwareCache[int] {
+	backends := [3]lru.Backend{lru.BackendMap, lru.BackendRadix, lru.BackendArenaRadix}
+	var caches [3]lru.PressureAwareCache[int]
+	for i, b := range backends {
+		caches[i] = lru.New[int](1000,
+			lru.WithBackend(b),
+			lru.WithInvariantChecking(true),
+			lru.WithWeigher(func(_ string, v int) uint64 { return uint64(v) }),
+			lru.WithPressureFunc(func() float64 { return *pressure }),
+			lru.WithCompactionThreshold(0.75),
+			lru.WithEvictionThreshold(0.90),
+			lru.WithEvictionRetentionRatio(retention),
+		).(lru.PressureAwareCache[int])
+	}
+	return caches
+}
+
+func assertZeroWatermarkParity(t *testing.T, caches [3]lru.PressureAwareCache[int], evictions [3][]int) {
+	t.Helper()
+	baseKeys := slices.Collect(caches[0].Keys())
+	baseStats := caches[0].Stats()
+	for i := 1; i < len(caches); i++ {
+		require.Equal(t, evictions[0], evictions[i])
+		require.Equal(t, baseKeys, slices.Collect(caches[i].Keys()))
+		st := caches[i].Stats()
+		assert.Equal(t, baseStats.Len, st.Len)
+		assert.Equal(t, baseStats.ZeroSizeCount, st.ZeroSizeCount)
+		assert.Equal(t, baseStats.CurrentSize, st.CurrentSize)
+		assert.Equal(t, baseStats.EvictionsPressure, st.EvictionsPressure)
+	}
+}
+
+func testZeroWatermarkTriggerA(t *testing.T) {
+	t.Helper()
+	pressure := 0.10
+	caches := makeZeroWatermarkParityCaches(&pressure, 0.50)
+
+	// 4 weighted entries (40B <= 500B target) + 32 zero-weight sibling pairs (16 distinct branches).
+	for i := range 4 {
+		k := fmt.Sprintf("%d", i)
+		for _, c := range caches {
+			_, err := c.Put(k, 10)
+			require.NoError(t, err)
+		}
+	}
+	for i := range 16 {
+		ka := fmt.Sprintf("%c/a", 'a'+i)
+		kb := fmt.Sprintf("%c/b", 'a'+i)
+		for _, c := range caches {
+			_, err := c.Put(ka, 0)
+			require.NoError(t, err)
+			_, err = c.Put(kb, 0)
+			require.NoError(t, err)
+		}
+	}
+
+	// Tier 2 shed: 36 -> 20 entries (4 weighted + 16 zero-weight across 8 branches),
+	// setting lastReclaimedLen = 18, lastReclaimedZeroCount = 16.
+	pressure = 0.95
+	var initEv [3][]int
+	for i, c := range caches {
+		initEv[i] = c.EvaluateMemoryPressure()
+	}
+	assertZeroWatermarkParity(t, caches, initEv)
+	require.Equal(t, 20, caches[0].Stats().Len)
+	require.Equal(t, 16, caches[0].Stats().ZeroSizeCount)
+	require.Equal(t, uint64(1), caches[0].Stats().CompactionsPressureTier2)
+	require.Zero(t, caches[1].Stats().CompactionsPressureTier2)
+	require.Equal(t, uint64(1), caches[2].Stats().CompactionsPressureTier2)
+
+	// Delete 4 zero-weight leaves from 4 distinct surviving branches (20% entry shrink < 25%,
+	// so MapCache/RadixCache do not auto-compact, while ArenaRadixCache frees 8/29 nodes >= 25%
+	// and auto-compacts). All backends must clamp lastReclaimedLen to 16 on zero-weight Delete.
+	for i := 8; i < 12; i++ {
+		k := fmt.Sprintf("%c/a", 'a'+i)
+		for _, c := range caches {
+			_, ok := c.Delete(k)
+			require.True(t, ok)
+		}
+	}
+	assert.Equal(t, uint64(1), caches[0].Stats().CompactionsPressureTier2)
+	assert.Zero(t, caches[1].Stats().CompactionsPressureTier2)
+	assert.Equal(t, uint64(2), caches[2].Stats().CompactionsPressureTier2,
+		"ArenaRadixCache should auto-compact from freed routing nodes on zero-weight deletes")
+
+	// Subsequent zero-weight Puts + Tier 2 evaluation must shed identically across all 3 backends.
+	for _, k := range []string{"new_z1", "new_z2"} {
+		var putEv [3][]int
+		for i, c := range caches {
+			var err error
+			putEv[i], err = c.Put(k, 0)
+			require.NoError(t, err)
+		}
+		assertZeroWatermarkParity(t, caches, putEv)
+	}
+	var postEv [3][]int
+	for i, c := range caches {
+		postEv[i] = c.EvaluateMemoryPressure()
+	}
+	assertZeroWatermarkParity(t, caches, postEv)
+	assert.Equal(t, 16, caches[0].Stats().Len)
+	assert.Equal(t, 12, caches[0].Stats().ZeroSizeCount)
+}
+
+func testZeroWatermarkTriggerB(t *testing.T) {
+	t.Helper()
+	pressure := 0.10
+	caches := makeZeroWatermarkParityCaches(&pressure, 0.50)
+
+	// 4 weighted entries + 24 zero-weight entries, with the MRU zero-weight key > 64 KiB.
+	for i := range 4 {
+		k := fmt.Sprintf("w_%02d", i)
+		for _, c := range caches {
+			_, err := c.Put(k, 10)
+			require.NoError(t, err)
+		}
+	}
+	bigZeroKey := "big/" + strings.Repeat("k", 70*1024)
+	for i := range 23 {
+		k := fmt.Sprintf("z_%02d", i)
+		for _, c := range caches {
+			_, err := c.Put(k, 0)
+			require.NoError(t, err)
+		}
+	}
+	for _, c := range caches {
+		_, err := c.Put(bigZeroKey, 0)
+		require.NoError(t, err)
+	}
+
+	// Tier 2 shed: 28 -> 16 entries (4 weighted + 12 zero-weight including bigZeroKey),
+	// setting lastReclaimedLen = 14, lastReclaimedZeroCount = 12.
+	pressure = 0.95
+	var initEv [3][]int
+	for i, c := range caches {
+		initEv[i] = c.EvaluateMemoryPressure()
+	}
+	assertZeroWatermarkParity(t, caches, initEv)
+	require.Equal(t, 16, caches[0].Stats().Len)
+
+	// Delete 3 zero-weight entries including bigZeroKey (18.75% entry shrink < 25%,
+	// while ArenaRadixCache triggers hasInlinePrefixArenaSlackLocked() auto-compaction).
+	for _, k := range []string{"z_12", "z_13", bigZeroKey} {
+		for _, c := range caches {
+			_, ok := c.Delete(k)
+			require.True(t, ok)
+		}
+	}
+	assert.Equal(t, uint64(1), caches[0].Stats().CompactionsPressureTier2)
+	assert.Zero(t, caches[1].Stats().CompactionsPressureTier2)
+	assert.Equal(t, uint64(2), caches[2].Stats().CompactionsPressureTier2,
+		"ArenaRadixCache should auto-compact from hasInlinePrefixArenaSlackLocked on >64 KiB key delete")
+
+	// Inserting a new zero-weight entry + Tier 2 shed must remain identical across all 3 backends.
+	var putEv [3][]int
+	for i, c := range caches {
+		var err error
+		putEv[i], err = c.Put("new_after_big", 0)
+		require.NoError(t, err)
+	}
+	assertZeroWatermarkParity(t, caches, putEv)
+
+	var postEv [3][]int
+	for i, c := range caches {
+		postEv[i] = c.EvaluateMemoryPressure()
+	}
+	assertZeroWatermarkParity(t, caches, postEv)
+	assert.Equal(t, 13, caches[0].Stats().Len)
+	assert.Equal(t, 9, caches[0].Stats().ZeroSizeCount)
+}
+
+func makeCompactInvariancePair(b lru.Backend, pressure *float64, retention float64) (lru.PressureAwareCache[int], lru.PressureAwareCache[int]) {
+	opts := []lru.Option{
+		lru.WithBackend(b),
+		lru.WithInvariantChecking(true),
+		lru.WithWeigher(func(_ string, v int) uint64 { return uint64(v) }),
+		lru.WithPressureFunc(func() float64 { return *pressure }),
+		lru.WithCompactionThreshold(0.75),
+		lru.WithEvictionThreshold(0.90),
+		lru.WithEvictionRetentionRatio(retention),
+	}
+	return lru.New[int](1000, opts...).(lru.PressureAwareCache[int]),
+		lru.New[int](1000, opts...).(lru.PressureAwareCache[int])
+}
+
+func testZeroWatermarkCompactPartialDeletes(t *testing.T, b lru.Backend) {
+	t.Helper()
+	pressure := 0.10
+	withCompact, withoutCompact := makeCompactInvariancePair(b, &pressure, 0.50)
+	for i := range 4 {
+		k := fmt.Sprintf("w_%02d", i)
+		_, _ = withCompact.Put(k, 10)
+		_, _ = withoutCompact.Put(k, 10)
+	}
+	for i := range 24 {
+		k := fmt.Sprintf("z_%02d", i)
+		_, _ = withCompact.Put(k, 0)
+		_, _ = withoutCompact.Put(k, 0)
+	}
+	pressure = 0.95
+	require.Equal(t, withCompact.EvaluateMemoryPressure(), withoutCompact.EvaluateMemoryPressure())
+
+	for _, k := range []string{"z_12", "z_13", "z_14"} {
+		_, ok1 := withCompact.Delete(k)
+		_, ok2 := withoutCompact.Delete(k)
+		require.True(t, ok1)
+		require.True(t, ok2)
+	}
+	withCompact.Compact()
+
+	for _, k := range []string{"new_z1", "new_z2"} {
+		ev1, err1 := withCompact.Put(k, 0)
+		ev2, err2 := withoutCompact.Put(k, 0)
+		require.NoError(t, err1)
+		require.NoError(t, err2)
+		assert.Equal(t, ev1, ev2)
+	}
+	assert.Equal(t, withCompact.EvaluateMemoryPressure(), withoutCompact.EvaluateMemoryPressure())
+	assert.Equal(t, slices.Collect(withCompact.Keys()), slices.Collect(withoutCompact.Keys()))
+	assert.Equal(t, withCompact.Stats().EvictionsPressure, withoutCompact.Stats().EvictionsPressure)
+}
+
+func testZeroWatermarkDrainReset(t *testing.T, b lru.Backend) {
+	t.Helper()
+	pressure := 0.10
+	drainedCompact, drainedNoCompact := makeCompactInvariancePair(b, &pressure, 0.50)
+	for i := range 10 {
+		k := fmt.Sprintf("w_%02d", i)
+		_, _ = drainedCompact.Put(k, 10)
+		_, _ = drainedNoCompact.Put(k, 10)
+	}
+	for i := range 14 {
+		k := fmt.Sprintf("z_%02d", i)
+		_, _ = drainedCompact.Put(k, 0)
+		_, _ = drainedNoCompact.Put(k, 0)
+	}
+	pressure = 0.95
+	require.Equal(t, drainedCompact.EvaluateMemoryPressure(), drainedNoCompact.EvaluateMemoryPressure())
+	require.Equal(t, 7, drainedCompact.Stats().ZeroSizeCount)
+
+	// Delete 6 of the 7 surviving zero-weight entries, then Replace the last one 0 -> 10.
+	for i := 7; i < 13; i++ {
+		k := fmt.Sprintf("z_%02d", i)
+		_, ok1 := drainedCompact.Delete(k)
+		_, ok2 := drainedNoCompact.Delete(k)
+		require.True(t, ok1)
+		require.True(t, ok2)
+	}
+	require.NoError(t, drainedCompact.Replace("z_13", 10))
+	require.NoError(t, drainedNoCompact.Replace("z_13", 10))
+	require.Zero(t, drainedCompact.Stats().ZeroSizeCount)
+	require.Zero(t, drainedNoCompact.Stats().ZeroSizeCount)
+
+	drainedCompact.Compact()
+
+	// Re-populate 2 zero-weight entries under sustained Tier 2 pressure and verify shedding.
+	for _, k := range []string{"fresh_z0", "fresh_z1"} {
+		ev1, err1 := drainedCompact.Put(k, 0)
+		ev2, err2 := drainedNoCompact.Put(k, 0)
+		require.NoError(t, err1)
+		require.NoError(t, err2)
+		assert.Equal(t, ev1, ev2)
+	}
+	evEval1 := drainedCompact.EvaluateMemoryPressure()
+	evEval2 := drainedNoCompact.EvaluateMemoryPressure()
+	assert.Equal(t, evEval1, evEval2)
+	assert.Equal(t, 1, drainedCompact.Stats().ZeroSizeCount,
+		"newly inserted zero-weight entries must shed to retention ratio after zeroSizeCount hit 0")
+	assert.Equal(t, 1, drainedNoCompact.Stats().ZeroSizeCount)
+	assert.Equal(t, slices.Collect(drainedCompact.Keys()), slices.Collect(drainedNoCompact.Keys()))
+}
+
+func TestDifferential_ZeroWeightWatermarkParityAndCompactInvariance(t *testing.T) {
+	t.Run("TriggerA_RoutingNodeSlackAutoCompactParity", testZeroWatermarkTriggerA)
+	t.Run("TriggerB_LargeKeyPrefixArenaSlackParity", testZeroWatermarkTriggerB)
+	t.Run("TriggerC_LosslessCompactInvarianceAndZeroCountDrainReset", func(t *testing.T) {
+		for _, b := range []lru.Backend{lru.BackendMap, lru.BackendRadix, lru.BackendArenaRadix} {
+			t.Run(b.String(), func(t *testing.T) {
+				testZeroWatermarkCompactPartialDeletes(t, b)
+				testZeroWatermarkDrainReset(t, b)
+			})
+		}
+	})
+}
+
+func makePressureParityCache(b lru.Backend, maxSize uint64, pressure *float64, retention float64) lru.PressureAwareCache[int] {
+	return lru.New[int](maxSize,
+		lru.WithBackend(b),
+		lru.WithInvariantChecking(true),
+		lru.WithWeigher(func(_ string, v int) uint64 { return uint64(v) }),
+		lru.WithPressureFunc(func() float64 { return *pressure }),
+		lru.WithCompactionThreshold(0.75),
+		lru.WithEvictionThreshold(0.90),
+		lru.WithEvictionRetentionRatio(retention),
+	).(lru.PressureAwareCache[int])
+}
+
+func seedPureZeroAtMaxSizeUnderTier2(t *testing.T, c lru.PressureAwareCache[int], maxSize uint64, pressure *float64, retention float64) {
+	t.Helper()
+	*pressure = 0.10
+	// Seed maxSize zero-weight entries first, then extraWeighted weighted entries (no evictions),
+	// promote the zero-weight entries so the weighted entries sit at the LRU tail, then insert
+	// extraWeighted more zero-weight entries (each evicting one weighted tail) so zeroSizeCount
+	// reaches preZeroCount > maxSize with CurrentSize == 0. Tier 2 EvaluateMemoryPressure() then
+	// sheds down to exactly zeroSizeCount == maxSize with lastReclaimedZeroCount == maxSize.
+	preZeroCount := int(math.Ceil(float64(maxSize) / retention))
+	for int(float64(preZeroCount)*retention) < int(maxSize) {
+		preZeroCount++
+	}
+	extraWeighted := preZeroCount - int(maxSize)
+	for i := range int(maxSize) {
+		_, err := c.Put(fmt.Sprintf("z_%d", i), 0)
+		require.NoError(t, err)
+	}
+	for i := range extraWeighted {
+		_, err := c.Put(fmt.Sprintf("w_%d", i), 1)
+		require.NoError(t, err)
+	}
+	for i := range int(maxSize) {
+		_, ok := c.Get(fmt.Sprintf("z_%d", i))
+		require.True(t, ok)
+	}
+	for i := int(maxSize); i < preZeroCount; i++ {
+		_, err := c.Put(fmt.Sprintf("z_%d", i), 0)
+		require.NoError(t, err)
+	}
+	require.Equal(t, preZeroCount, c.Stats().ZeroSizeCount)
+	require.Zero(t, c.Stats().CurrentSize)
+
+	*pressure = 0.95
+	ev := c.EvaluateMemoryPressure()
+	require.Len(t, ev, preZeroCount-int(maxSize))
+	require.Equal(t, int(maxSize), c.Stats().Len)
+	require.Equal(t, int(maxSize), c.Stats().ZeroSizeCount)
+}
+
+func testReplaceVsPutZeroWeightShrinkParity(t *testing.T, b lru.Backend, maxSize uint64) {
+	t.Helper()
+	pressure := 0.10
+	putCache := makePressureParityCache(b, maxSize, &pressure, 0.50)
+	replaceCache := makePressureParityCache(b, maxSize, &pressure, 0.50)
+
+	seedPureZeroAtMaxSizeUnderTier2(t, putCache, maxSize, &pressure, 0.50)
+	seedPureZeroAtMaxSizeUnderTier2(t, replaceCache, maxSize, &pressure, 0.50)
+
+	_, err := putCache.Put("mru", 1)
+	require.NoError(t, err)
+	_, err = replaceCache.Put("mru", 1)
+	require.NoError(t, err)
+
+	putPressBefore := putCache.Stats().EvictionsPressure
+	repPressBefore := replaceCache.Stats().EvictionsPressure
+	require.Equal(t, putPressBefore, repPressBefore)
+
+	_, err = putCache.Put("mru", 0)
+	require.NoError(t, err)
+	require.NoError(t, replaceCache.Replace("mru", 0))
+
+	assert.Equal(t, putPressBefore, putCache.Stats().EvictionsPressure, "Put(mru, 0) must not trigger spurious pressure eviction")
+	assert.Equal(t, repPressBefore, replaceCache.Stats().EvictionsPressure, "Replace(mru, 0) must not trigger spurious pressure eviction")
+	assert.Equal(t, int(maxSize), putCache.Stats().Len)
+	assert.Equal(t, int(maxSize), replaceCache.Stats().Len)
+	assert.Equal(t, int(maxSize), putCache.Stats().ZeroSizeCount)
+	assert.Equal(t, int(maxSize), replaceCache.Stats().ZeroSizeCount)
+	assert.Equal(t, slices.Collect(putCache.Keys()), slices.Collect(replaceCache.Keys()))
+
+	// Follow-up EvaluateMemoryPressure must remain idempotent (especially at maxSize=1 where mru was protected during Replace).
+	assert.Empty(t, putCache.EvaluateMemoryPressure())
+	assert.Empty(t, replaceCache.EvaluateMemoryPressure())
+	assert.Equal(t, putPressBefore, putCache.Stats().EvictionsPressure)
+	assert.Equal(t, repPressBefore, replaceCache.Stats().EvictionsPressure)
+	assert.Equal(t, int(maxSize), replaceCache.Stats().Len)
+	assert.Equal(t, slices.Collect(putCache.Keys()), slices.Collect(replaceCache.Keys()))
+}
+
+func TestDifferential_ReplaceVsPutZeroWeightShrinkParityUnderPressure(t *testing.T) {
+	for _, b := range []lru.Backend{lru.BackendMap, lru.BackendRadix, lru.BackendArenaRadix} {
+		t.Run(b.String(), func(t *testing.T) {
+			t.Run("MaxSize10", func(t *testing.T) {
+				testReplaceVsPutZeroWeightShrinkParity(t, b, 10)
+			})
+			t.Run("MaxSize1", func(t *testing.T) {
+				testReplaceVsPutZeroWeightShrinkParity(t, b, 1)
+			})
+		})
+	}
+}
+
+func testZeroWeightNewKeySteadyState(t *testing.T, b lru.Backend, maxSize uint64, retention float64) {
+	t.Helper()
+	pressure := 0.10
+	c := makePressureParityCache(b, maxSize, &pressure, retention)
+	seedPureZeroAtMaxSizeUnderTier2(t, c, maxSize, &pressure, retention)
+
+	stBefore := c.Stats()
+	const churnPuts = 25
+	for i := range churnPuts {
+		ev, err := c.Put(fmt.Sprintf("steady_%d", i), 0)
+		require.NoError(t, err)
+		assert.Len(t, ev, 1, "steady-state Put(newKey, 0) must evict 1-in/1-out")
+	}
+
+	stAfter := c.Stats()
+	assert.Equal(t, stBefore.EvictionsCapacity+churnPuts, stAfter.EvictionsCapacity)
+	assert.Equal(t, stBefore.EvictionsPressure, stAfter.EvictionsPressure,
+		"steady-state Put(newKey, 0) must not trigger spurious pressure evictions")
+	assert.Equal(t, int(maxSize), stAfter.Len)
+	assert.Equal(t, int(maxSize), stAfter.ZeroSizeCount)
+	assert.Empty(t, c.EvaluateMemoryPressure())
+}
+
+func testZeroWeightNewKeyMixedCacheWatermarks(t *testing.T, b lru.Backend) {
+	t.Helper()
+	pressure := 0.10
+	c := makePressureParityCache(b, 10, &pressure, 0.90)
+
+	// Build L=14, Z=12, currentSize=2: seed 4 weighted + 12 zero-weight (evicts w0, w1),
+	// then promote w2, w3 to MRU so z0..z11 are at the LRU tail.
+	for i := range 4 {
+		_, err := c.Put(fmt.Sprintf("w%d", i), 1)
+		require.NoError(t, err)
+	}
+	for i := range 12 {
+		_, err := c.Put(fmt.Sprintf("z%d", i), 0)
+		require.NoError(t, err)
+	}
+	for _, k := range []string{"w2", "w3"} {
+		_, ok := c.Get(k)
+		require.True(t, ok)
+	}
+	require.Equal(t, 14, c.Stats().Len)
+	require.Equal(t, 12, c.Stats().ZeroSizeCount)
+	require.Equal(t, uint64(2), c.Stats().CurrentSize)
+
+	// Tier 2 shed at ret=0.90: targetLen=12, targetZeroCount=10 -> sheds z0, z1;
+	// leaves L=12, Z=10, currentSize=2, lastReclaimedZeroCount=10, lastReclaimedLen=12.
+	pressure = 0.95
+	ev := c.EvaluateMemoryPressure()
+	require.Len(t, ev, 2)
+	require.Equal(t, 12, c.Stats().Len)
+	require.Equal(t, 10, c.Stats().ZeroSizeCount)
+
+	// Case 1: LRU tail is zero-weight (z2). Put(newKey, 0) must preserve both watermarks (0 spurious pressure evictions).
+	pressBefore := c.Stats().EvictionsPressure
+	evZero, err := c.Put("z_new_zero_tail", 0)
+	require.NoError(t, err)
+	assert.Len(t, evZero, 1)
+	assert.Equal(t, pressBefore, c.Stats().EvictionsPressure,
+		"evicting only zero-weight entry on Put(newKey, 0) must preserve lastReclaimedLen and lastReclaimedZeroCount")
+	assert.Equal(t, 12, c.Stats().Len)
+	assert.Equal(t, 10, c.Stats().ZeroSizeCount)
+	assert.Equal(t, uint64(2), c.Stats().CurrentSize)
+	assert.Empty(t, c.EvaluateMemoryPressure())
+
+	// Case 2: Move w2 (weighted) to the LRU tail by touching every other entry.
+	for _, k := range []string{"w3", "z3", "z4", "z5", "z6", "z7", "z8", "z9", "z10", "z11", "z_new_zero_tail"} {
+		_, ok := c.Get(k)
+		require.True(t, ok)
+	}
+	evWeighted, err := c.Put("z_evict_weighted_tail", 0)
+	require.NoError(t, err)
+	// Capacity eviction removes w2 (size 1 -> evictedWeighted=true -> lastReclaimedLen resets to 0),
+	// Z rises to 11 (> lastReclaimedZeroCount 10) and L=12 (> targetLen 10), so Tier 2 sheds 1 zero-weight entry.
+	assert.Len(t, evWeighted, 2)
+	assert.Equal(t, pressBefore+1, c.Stats().EvictionsPressure,
+		"evicting a weighted entry on Put(newKey, 0) must reset lastReclaimedLen so Tier 2 sheds excess zero-weight entry")
+	assert.Equal(t, 11, c.Stats().Len)
+	assert.Equal(t, 10, c.Stats().ZeroSizeCount)
+	assert.Equal(t, uint64(1), c.Stats().CurrentSize)
+}
+
+func testZeroWeightNewKeyMaxSizeOneWithChurnCompact(t *testing.T, b lru.Backend) {
+	t.Helper()
+	pressure := 0.10
+	c := makePressureParityCache(b, 1, &pressure, 0.50)
+	seedPureZeroAtMaxSizeUnderTier2(t, c, 1, &pressure, 0.50)
+
+	pressBefore := c.Stats().EvictionsPressure
+	// Exceed minChurnCompactDeletes (64) to trigger clearEmpty*StateLocked -> resetWatermarks().
+	const churnPuts = 100
+	for i := range churnPuts {
+		ev, err := c.Put(fmt.Sprintf("k_%d", i), 0)
+		require.NoError(t, err)
+		require.Len(t, ev, 1, "maxSize=1 Put(newKey, 0) #%d must evict 1-in/1-out", i)
+	}
+
+	st := c.Stats()
+	assert.Equal(t, pressBefore, st.EvictionsPressure,
+		"maxSize=1 Put(newKey, 0) with churn compaction must not trigger spurious pressure evictions")
+	assert.GreaterOrEqual(t, st.CompactionsPressureTier2, uint64(1),
+		"churn deletes should trigger empty pre-put Tier 2 compaction")
+	assert.Equal(t, 1, st.Len)
+	assert.Equal(t, 1, st.ZeroSizeCount)
+	assert.Empty(t, c.EvaluateMemoryPressure())
+	assert.Equal(t, 1, c.Stats().Len)
+}
+
+func TestDifferential_ZeroWeightNewKeyPutWatermarksUnderPressure(t *testing.T) {
+	for _, b := range []lru.Backend{lru.BackendMap, lru.BackendRadix, lru.BackendArenaRadix} {
+		t.Run(b.String(), func(t *testing.T) {
+			t.Run("PureZeroSteadyState_MaxSize10_Ret050", func(t *testing.T) {
+				testZeroWeightNewKeySteadyState(t, b, 10, 0.50)
+			})
+			t.Run("PureZeroSteadyState_MaxSize100_Ret090", func(t *testing.T) {
+				testZeroWeightNewKeySteadyState(t, b, 100, 0.90)
+			})
+			t.Run("MixedCacheLastReclaimedLenPreservedAndReset", func(t *testing.T) {
+				testZeroWeightNewKeyMixedCacheWatermarks(t, b)
+			})
+			t.Run("MaxSize1WithChurnEmptyPrePutCompaction", func(t *testing.T) {
+				testZeroWeightNewKeyMaxSizeOneWithChurnCompact(t, b)
+			})
+		})
+	}
+}

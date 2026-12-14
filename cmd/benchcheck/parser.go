@@ -23,6 +23,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Standard and custom Go benchmark metric units produced by testing.B.
@@ -76,8 +78,11 @@ type Suite struct {
 // NormalizeBenchmarkName strips a trailing "-<procs>" CPU count suffix (such as "-96" or "-4")
 // added by Go's testing package when GOMAXPROCS > 1, returning the canonical benchmark name.
 func NormalizeBenchmarkName(raw string) string {
+	if !isValidBenchmarkName(raw) {
+		return raw
+	}
 	idx := strings.LastIndexByte(raw, '-')
-	if idx <= len("Benchmark") || idx+1 >= len(raw) {
+	if idx < len("Benchmark") || idx+1 >= len(raw) {
 		return raw
 	}
 	suffix := raw[idx+1:]
@@ -118,7 +123,8 @@ func Parse(r io.Reader, agg AggregationMode) (*Suite, error) {
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
-		trimmed := strings.TrimSpace(scanner.Text())
+		rawLine := scanner.Text()
+		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" {
 			continue
 		}
@@ -133,6 +139,10 @@ func Parse(r io.Reader, agg AggregationMode) (*Suite, error) {
 		}
 
 		if !strings.HasPrefix(trimmed, "Benchmark") {
+			continue
+		}
+
+		if isVerboseBenchmarkHeader(rawLine) {
 			continue
 		}
 
@@ -193,6 +203,27 @@ func isTestFailureLine(trimmed string) bool {
 		strings.HasPrefix(trimmed, "--- FAIL:")
 }
 
+// isValidBenchmarkName reports whether name matches Go's cmd/go benchmark naming rule
+// (cmd/go's isTest(name, "Benchmark")): it must start with "Benchmark" and either equal
+// "Benchmark" or have a non-lowercase rune immediately following.
+func isValidBenchmarkName(name string) bool {
+	if !strings.HasPrefix(name, "Benchmark") {
+		return false
+	}
+	if len(name) == len("Benchmark") {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(name[len("Benchmark"):])
+	return !unicode.IsLower(r)
+}
+
+func isVerboseBenchmarkHeader(rawLine string) bool {
+	if strings.IndexFunc(rawLine, unicode.IsSpace) >= 0 {
+		return false
+	}
+	return isValidBenchmarkName(rawLine)
+}
+
 func parseMetadataLine(trimmed string) (key, val string, ok bool) {
 	colonIdx := strings.IndexByte(trimmed, ':')
 	if colonIdx <= 0 {
@@ -214,7 +245,7 @@ func parseBenchmarkLine(trimmed string, lineNum int) (Sample, error) {
 	}
 
 	rawName := fields[0]
-	if len(rawName) <= len("Benchmark") {
+	if !isValidBenchmarkName(rawName) {
 		return Sample{}, fmt.Errorf("line %d: invalid benchmark name %q", lineNum, rawName)
 	}
 

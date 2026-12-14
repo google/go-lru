@@ -16,6 +16,8 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -176,6 +178,36 @@ func TestNormalizeBenchmarkName(t *testing.T) {
 			raw:      "Benchmark_Custom-00",
 			expected: "Benchmark_Custom-00",
 		},
+		{
+			name:     "preserves bare Benchmark",
+			raw:      "Benchmark",
+			expected: "Benchmark",
+		},
+		{
+			name:     "strips single-digit core suffix from bare Benchmark",
+			raw:      "Benchmark-4",
+			expected: "Benchmark",
+		},
+		{
+			name:     "strips multi-core suffix from bare Benchmark",
+			raw:      "Benchmark-96",
+			expected: "Benchmark",
+		},
+		{
+			name:     "preserves non-numeric dash suffix on bare Benchmark",
+			raw:      "Benchmark-foo",
+			expected: "Benchmark-foo",
+		},
+		{
+			name:     "preserves invalid lowercase Benchmark prefix with numeric suffix",
+			raw:      "Benchmarking-4",
+			expected: "Benchmarking-4",
+		},
+		{
+			name:     "preserves non-benchmark name with numeric suffix",
+			raw:      "NotABenchmark-4",
+			expected: "NotABenchmark-4",
+		},
 	}
 
 	for _, tc := range cases {
@@ -285,6 +317,48 @@ func TestParse_MalformedAndFailingInputs(t *testing.T) {
 			input:       "--- FAIL: Benchmark_Get (0.01s)\n",
 			agg:         AggregateMedian,
 			expectedErr: "benchmark input contains test failure",
+		},
+		{
+			name:        "two-token malformed benchmark line",
+			input:       "Benchmark_Get_MapCache/Flat-4 1000\n",
+			agg:         AggregateMedian,
+			expectedErr: "malformed benchmark line",
+		},
+		{
+			name:        "three-token malformed benchmark line",
+			input:       "Benchmark_Get_MapCache/Flat-4 1000 50.0\n",
+			agg:         AggregateMedian,
+			expectedErr: "malformed benchmark line",
+		},
+		{
+			name:        "indented single-token benchmark line",
+			input:       "  Benchmark_Get_MapCache\n",
+			agg:         AggregateMedian,
+			expectedErr: "malformed benchmark line",
+		},
+		{
+			name:        "lowercase-suffix single-token line starting with Benchmark",
+			input:       "Benchmarking\n",
+			agg:         AggregateMedian,
+			expectedErr: "malformed benchmark line",
+		},
+		{
+			name:        "lowercase-suffix benchmark name with metrics",
+			input:       "Benchmarking\t1000\t10 ns/op\n",
+			agg:         AggregateMedian,
+			expectedErr: "invalid benchmark name",
+		},
+		{
+			name:        "truncated non-verbose line with trailing padding spaces and tab",
+			input:       "Benchmark_Get_MapCache/Flat-96\t1000\t50.0 ns/op\nBenchmark_Peek_MapCache-96             \t\n",
+			agg:         AggregateMedian,
+			expectedErr: "malformed benchmark line",
+		},
+		{
+			name:        "truncated non-verbose line with trailing tab",
+			input:       "Benchmark_Peek_MapCache-96\t\n",
+			agg:         AggregateMedian,
+			expectedErr: "malformed benchmark line",
 		},
 		{
 			name:        "odd token count on benchmark line",
@@ -833,4 +907,1242 @@ func TestCLI_EndToEndExitCodesAndStepSummary(t *testing.T) {
 		// Act & Assert: malformed benchmark file
 		assert.Equal(t, exitUsageErr, run([]string{"-head", malformedPath}, nil, &stdout, &stderr))
 	})
+}
+
+func TestIsValidBenchmarkName(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		expected bool
+	}{
+		{name: "bare Benchmark", input: "Benchmark", expected: true},
+		{name: "bare Benchmark with procs suffix", input: "Benchmark-4", expected: true},
+		{name: "bare Benchmark with multi-digit procs suffix", input: "Benchmark-96", expected: true},
+		{name: "bare Benchmark with sub-benchmark", input: "Benchmark/Sub", expected: true},
+		{name: "underscore suffix", input: "Benchmark_Foo", expected: true},
+		{name: "uppercase letter suffix", input: "BenchmarkFoo", expected: true},
+		{name: "digit suffix", input: "Benchmark1", expected: true},
+		{name: "lowercase letter after Benchmark rejected", input: "Benchmarking", expected: false},
+		{name: "lowercase plural with colon rejected", input: "Benchmarks:", expected: false},
+		{name: "empty string rejected", input: "", expected: false},
+		{name: "non-Benchmark prefix rejected", input: "TestFoo", expected: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, isValidBenchmarkName(tc.input))
+		})
+	}
+}
+
+func TestIsVerboseBenchmarkHeader(t *testing.T) {
+	cases := []struct {
+		name     string
+		rawLine  string
+		expected bool
+	}{
+		{name: "top-level underscore benchmark", rawLine: "Benchmark_Get_MapCache", expected: true},
+		{name: "sub-benchmark header", rawLine: "Benchmark_Get_MapCache/Flat", expected: true},
+		{name: "camel-case benchmark", rawLine: "BenchmarkFoo", expected: true},
+		{name: "camel-case sub-benchmark", rawLine: "BenchmarkFoo/Sub", expected: true},
+		{name: "bare Benchmark name", rawLine: "Benchmark", expected: true},
+		{name: "bare Benchmark with sub-benchmark", rawLine: "Benchmark/Sub", expected: true},
+		{name: "digit after Benchmark", rawLine: "Benchmark1", expected: true},
+		{name: "leading space rejected", rawLine: " Benchmark_Get_MapCache", expected: false},
+		{name: "leading tab rejected", rawLine: "\tBenchmark_Get_MapCache", expected: false},
+		{name: "truncated non-verbose line with trailing spaces and tab rejected", rawLine: "Benchmark_Peek_MapCache-96             \t", expected: false},
+		{name: "truncated non-verbose line with trailing tab rejected", rawLine: "Benchmark_Peek_MapCache-96\t", expected: false},
+		{name: "trailing space rejected", rawLine: "Benchmark_Peek_MapCache-96 ", expected: false},
+		{name: "lowercase letter after Benchmark rejected", rawLine: "Benchmarking", expected: false},
+		{name: "lowercase plural with colon rejected", rawLine: "Benchmarks:", expected: false},
+		{name: "multi-token benchmark result line", rawLine: "Benchmark_Get_MapCache/Flat-96\t1000\t50 ns/op", expected: false},
+		{name: "two-token malformed benchmark line", rawLine: "Benchmark_Get_MapCache/Flat-96 1000", expected: false},
+		{name: "non-benchmark line", rawLine: "PASS", expected: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			actual := isVerboseBenchmarkHeader(tc.rawLine)
+			assert.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestParse_VerboseGoTestBenchmarkOutput(t *testing.T) {
+	input := `goos: linux
+goarch: amd64
+pkg: github.com/google/go-lru
+cpu: Intel(R) Xeon(R) CPU @ 2.60GHz
+Benchmark_Get_MapCache
+Benchmark_Get_MapCache/Flat
+Benchmark_Get_MapCache/Flat-96         	   23434	        48.00 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Get_MapCache/Flat-96         	   21966	        52.00 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Peek_MapCache
+Benchmark_Peek_MapCache-96             	   29308	        34.00 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Peek_MapCache-96             	   28678	        36.00 ns/op	       0 B/op	       0 allocs/op
+BenchmarkFoo
+BenchmarkFoo/Sub
+BenchmarkFoo/Sub-96                    	   10000	        12.00 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/google/go-lru	0.032s
+`
+
+	suite, err := Parse(strings.NewReader(input), AggregateMedian)
+	require.NoError(t, err)
+
+	assert.Equal(t, "linux", suite.Metadata["goos"])
+	assert.Equal(t, []string{
+		"Benchmark_Get_MapCache/Flat",
+		"Benchmark_Peek_MapCache",
+		"BenchmarkFoo/Sub",
+	}, suite.Order)
+
+	flat := suite.Results["Benchmark_Get_MapCache/Flat"]
+	require.NotNil(t, flat)
+	assert.Len(t, flat.Samples, 2)
+	assert.InDelta(t, 50.0, flat.Metrics[UnitNsPerOp], 1e-6)
+
+	peek := suite.Results["Benchmark_Peek_MapCache"]
+	require.NotNil(t, peek)
+	assert.Len(t, peek.Samples, 2)
+	assert.InDelta(t, 35.0, peek.Metrics[UnitNsPerOp], 1e-6)
+
+	foo := suite.Results["BenchmarkFoo/Sub"]
+	require.NotNil(t, foo)
+	assert.Len(t, foo.Samples, 1)
+	assert.InDelta(t, 12.0, foo.Metrics[UnitNsPerOp], 1e-6)
+}
+
+func TestParse_VerboseHeadersOnlyReturnsErrNoBenchmarksFound(t *testing.T) {
+	input := `goos: linux
+goarch: amd64
+pkg: github.com/google/go-lru
+Benchmark_Get_MapCache
+Benchmark_Get_MapCache/Flat
+BenchmarkFoo
+Benchmark
+PASS
+`
+
+	suite, err := Parse(strings.NewReader(input), AggregateMedian)
+	require.ErrorIs(t, err, ErrNoBenchmarksFound)
+	assert.Nil(t, suite)
+}
+
+func TestParseAndCompare_BareBenchmarkName(t *testing.T) {
+	t.Run("parses bare Benchmark line from -cpu=1", func(t *testing.T) {
+		suite, err := Parse(strings.NewReader("Benchmark\t1000000\t12.3 ns/op\n"), AggregateMedian)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Benchmark"}, suite.Order)
+		res := suite.Results["Benchmark"]
+		require.NotNil(t, res)
+		require.Len(t, res.Samples, 1)
+		assert.Equal(t, "Benchmark", res.Samples[0].RawName)
+		assert.Equal(t, "Benchmark", res.Samples[0].Name)
+		assert.Equal(t, int64(1000000), res.Iterations)
+		assert.InDelta(t, 12.3, res.Metrics[UnitNsPerOp], 1e-6)
+	})
+
+	t.Run("parses verbose bare Benchmark header and result", func(t *testing.T) {
+		input := "Benchmark\nBenchmark\t1000000\t12.3 ns/op\n"
+		suite, err := Parse(strings.NewReader(input), AggregateMedian)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"Benchmark"}, suite.Order)
+		res := suite.Results["Benchmark"]
+		require.NotNil(t, res)
+		require.Len(t, res.Samples, 1)
+		assert.Equal(t, int64(1000000), res.Iterations)
+		assert.InDelta(t, 12.3, res.Metrics[UnitNsPerOp], 1e-6)
+	})
+
+	t.Run("CompareSuites matches baseline Benchmark-4 against candidate Benchmark-96", func(t *testing.T) {
+		baseSuite, err := Parse(strings.NewReader("Benchmark-4\t1000000\t50.0 ns/op\t0 B/op\t0 allocs/op\n"), AggregateMedian)
+		require.NoError(t, err)
+		candSuite, err := Parse(strings.NewReader("Benchmark-96\t1000000\t51.0 ns/op\t0 B/op\t0 allocs/op\n"), AggregateMedian)
+		require.NoError(t, err)
+
+		rep, err := CompareSuites(baseSuite, candSuite, DefaultComparisonConfig())
+		require.NoError(t, err)
+		assert.True(t, rep.Passed())
+		assert.Equal(t, []string{"Benchmark"}, rep.MatchedBenchmarks)
+		assert.Empty(t, rep.MissingInCandidate)
+		assert.Empty(t, rep.NewInCandidate)
+		assert.Empty(t, rep.Regressions)
+	})
+}
+
+func TestCLI_VerboseBenchmarkOutput(t *testing.T) {
+	t.Run("exit 0 on verbose go test -v -bench output via stdin", func(t *testing.T) {
+		verboseInput := `goos: linux
+goarch: amd64
+pkg: github.com/google/go-lru
+cpu: Intel(R) Xeon(R) CPU @ 2.60GHz
+Benchmark_Get_MapCache
+Benchmark_Get_MapCache/Flat
+Benchmark_Get_MapCache/Flat-96         	   23434	        49.57 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Get_MapCache/Flat-96         	   21966	        50.99 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Peek_MapCache
+Benchmark_Peek_MapCache-96             	   29308	        35.54 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Peek_MapCache-96             	   28678	        37.93 ns/op	       0 B/op	       0 allocs/op
+PASS
+ok  	github.com/google/go-lru	0.032s
+`
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-head", "-", "-format", "text"},
+			strings.NewReader(verboseInput),
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "Performance Benchmark & Target Check: PASSED")
+		assert.Contains(t, stdout.String(), "Candidate benchmarks evaluated: 2")
+	})
+
+	t.Run("exit 2 on header-only verbose output", func(t *testing.T) {
+		headerOnly := "goos: linux\nBenchmark_Get_MapCache\nBenchmark_Get_MapCache/Flat\nPASS\n"
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-head", "-", "-format", "text"},
+			strings.NewReader(headerOnly),
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitUsageErr, code)
+		assert.Contains(t, stderr.String(), ErrNoBenchmarksFound.Error())
+	})
+}
+
+func TestCLI_CheckTargetsDisabled_TargetRuleLoadingAndAllowWithinTargets(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Benchmark_Get_MapCache/Flat increases 50 -> 100 ns/op (+100% > +35% threshold,
+	// +50 ns > +15 ns min delta), which is within DefaultTargets' 120 ns/op budget.
+	// Benchmark_Peek_MapCache stays at 950 ns/op (violates DefaultTargets' 75 ns/op
+	// absolute target, but has 0% relative change) to prove -check-targets=false does
+	// not emit target check failures.
+	baseDefault := `Benchmark_Get_MapCache/Flat-96 	 1000000	        50.0 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Peek_MapCache-96     	  100000	       950.0 ns/op	       0 B/op	       0 allocs/op
+`
+	headDefault := `Benchmark_Get_MapCache/Flat-96 	 1000000	       100.0 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Peek_MapCache-96     	  100000	       950.0 ns/op	       0 B/op	       0 allocs/op
+`
+	baseDefaultPath := writeTempDataFile(t, tmpDir, "base_default.golden", baseDefault)
+	headDefaultPath := writeTempDataFile(t, tmpDir, "head_default.golden", headDefault)
+
+	t.Run("default allow-within-targets allows relative increase within default target without target check", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-check-targets=false", "-base", baseDefaultPath, "-head", headDefaultPath, "-format", "text"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "Performance Benchmark & Target Check: PASSED")
+		assert.NotContains(t, stdout.String(), "Target check:")
+		assert.NotContains(t, stdout.String(), "[TARGET FAIL]")
+	})
+
+	t.Run("custom targets honors custom target budget when allow-within-targets is true", func(t *testing.T) {
+		baseCustom := `Benchmark_Custom_Op-96         	  500000	       100.0 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Custom_AbsExceed-96  	  100000	       500.0 ns/op	       0 B/op	       0 allocs/op
+`
+		headCustom := `Benchmark_Custom_Op-96         	  250000	       200.0 ns/op	       0 B/op	       0 allocs/op
+Benchmark_Custom_AbsExceed-96  	  100000	       500.0 ns/op	       0 B/op	       0 allocs/op
+`
+		baseCustomPath := writeTempDataFile(t, tmpDir, "base_custom.golden", baseCustom)
+		headCustomPath := writeTempDataFile(t, tmpDir, "head_custom.golden", headCustom)
+
+		looseTargets := `[
+			{"pattern": "Benchmark_Custom_Op", "max_ns_per_op": 250, "max_bytes_per_op": 0, "max_allocs_per_op": 0},
+			{"pattern": "Benchmark_Custom_AbsExceed", "max_ns_per_op": 100, "max_bytes_per_op": 0, "max_allocs_per_op": 0}
+		]`
+		looseTargetsPath := writeTempDataFile(t, tmpDir, "custom_loose.json", looseTargets)
+
+		tightTargets := `[
+			{"pattern": "Benchmark_Custom_Op", "max_ns_per_op": 150, "max_bytes_per_op": 0, "max_allocs_per_op": 0},
+			{"pattern": "Benchmark_Custom_AbsExceed", "max_ns_per_op": 100, "max_bytes_per_op": 0, "max_allocs_per_op": 0}
+		]`
+		tightTargetsPath := writeTempDataFile(t, tmpDir, "custom_tight.json", tightTargets)
+
+		var stdoutLoose, stderrLoose bytes.Buffer
+		codeLoose := run(
+			[]string{
+				"-check-targets=false",
+				"-targets", looseTargetsPath,
+				"-allow-within-targets=true",
+				"-base", baseCustomPath,
+				"-head", headCustomPath,
+				"-format", "text",
+			},
+			nil,
+			&stdoutLoose,
+			&stderrLoose,
+		)
+		assert.Equal(t, exitOK, codeLoose)
+		assert.Empty(t, stderrLoose.String())
+		assert.Contains(t, stdoutLoose.String(), "Performance Benchmark & Target Check: PASSED")
+		assert.NotContains(t, stdoutLoose.String(), "Target check:")
+		assert.NotContains(t, stdoutLoose.String(), "[TARGET FAIL]")
+
+		var stdoutTight, stderrTight bytes.Buffer
+		codeTight := run(
+			[]string{
+				"-check-targets=false",
+				"-targets", tightTargetsPath,
+				"-allow-within-targets=true",
+				"-base", baseCustomPath,
+				"-head", headCustomPath,
+				"-format", "text",
+			},
+			nil,
+			&stdoutTight,
+			&stderrTight,
+		)
+		assert.Equal(t, exitViolation, codeTight)
+		assert.Empty(t, stderrTight.String())
+		assert.Contains(t, stdoutTight.String(), "[REGRESSION] Benchmark_Custom_Op (ns/op)")
+		assert.NotContains(t, stdoutTight.String(), "[TARGET FAIL]")
+
+		var stdoutDisabled, stderrDisabled bytes.Buffer
+		codeDisabled := run(
+			[]string{
+				"-check-targets=false",
+				"-targets", looseTargetsPath,
+				"-allow-within-targets=false",
+				"-base", baseCustomPath,
+				"-head", headCustomPath,
+				"-format", "text",
+			},
+			nil,
+			&stdoutDisabled,
+			&stderrDisabled,
+		)
+		assert.Equal(t, exitViolation, codeDisabled)
+		assert.Empty(t, stderrDisabled.String())
+		assert.Contains(t, stdoutDisabled.String(), "[REGRESSION] Benchmark_Custom_Op (ns/op)")
+		assert.NotContains(t, stdoutDisabled.String(), "[TARGET FAIL]")
+	})
+
+	t.Run("allow-within-targets=false fails on relative regression", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{
+				"-check-targets=false",
+				"-allow-within-targets=false",
+				"-base", baseDefaultPath,
+				"-head", headDefaultPath,
+				"-format", "text",
+			},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitViolation, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "[REGRESSION] Benchmark_Get_MapCache/Flat (ns/op)")
+		assert.NotContains(t, stdout.String(), "Target check:")
+		assert.NotContains(t, stdout.String(), "[TARGET FAIL]")
+	})
+
+	t.Run("nonexistent or malformed targets path returns exit 2 even with check-targets=false", func(t *testing.T) {
+		nonexistentPath := filepath.Join(tmpDir, "nonexistent.json")
+		malformedTargetsPath := writeTempDataFile(t, tmpDir, "bad_targets.json", "{not-json")
+
+		var stdout1, stderr1 bytes.Buffer
+		code1 := run(
+			[]string{"-check-targets=false", "-targets", nonexistentPath, "-base", baseDefaultPath, "-head", headDefaultPath},
+			nil,
+			&stdout1,
+			&stderr1,
+		)
+		assert.Equal(t, exitUsageErr, code1)
+		assert.Contains(t, stderr1.String(), "failed to read targets file")
+
+		var stdout2, stderr2 bytes.Buffer
+		code2 := run(
+			[]string{
+				"-check-targets=false",
+				"-allow-within-targets=false",
+				"-targets", nonexistentPath,
+				"-base", baseDefaultPath,
+				"-head", headDefaultPath,
+			},
+			nil,
+			&stdout2,
+			&stderr2,
+		)
+		assert.Equal(t, exitUsageErr, code2)
+		assert.Contains(t, stderr2.String(), "failed to read targets file")
+
+		var stdout3, stderr3 bytes.Buffer
+		code3 := run(
+			[]string{"-check-targets=false", "-targets", malformedTargetsPath, "-base", baseDefaultPath, "-head", headDefaultPath},
+			nil,
+			&stdout3,
+			&stderr3,
+		)
+		assert.Equal(t, exitUsageErr, code3)
+		assert.Contains(t, stderr3.String(), "failed to parse targets JSON")
+	})
+}
+
+func TestCLI_AggregationFlagValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	sample := "Benchmark_Get_MapCache/Flat-96\t1000000\t50.0 ns/op\t0 B/op\t0 allocs/op\n"
+	validDataPath := writeTempDataFile(t, tmpDir, "valid_agg.golden", sample)
+
+	invalidCases := []struct {
+		name           string
+		rawAgg         string
+		expectedStderr string
+	}{
+		{
+			name:           "empty string",
+			rawAgg:         "",
+			expectedStderr: `benchcheck: unsupported -agg "" (expected 'median' or 'mean')`,
+		},
+		{
+			name:           "whitespace only",
+			rawAgg:         "   ",
+			expectedStderr: `benchcheck: unsupported -agg "   " (expected 'median' or 'mean')`,
+		},
+		{
+			name:           "unknown mode",
+			rawAgg:         "invalid",
+			expectedStderr: `benchcheck: unsupported -agg "invalid" (expected 'median' or 'mean')`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+
+			code := run(
+				[]string{"-head", validDataPath, "-agg", tc.rawAgg},
+				nil,
+				&stdout,
+				&stderr,
+			)
+
+			assert.Equal(t, exitUsageErr, code)
+			assert.Empty(t, stdout.String())
+			assert.Contains(t, stderr.String(), tc.expectedStderr)
+		})
+	}
+
+	t.Run("rejects invalid -agg before opening candidate file", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		missingPath := filepath.Join(tmpDir, "does_not_exist.golden")
+
+		code := run(
+			[]string{"-head", missingPath, "-agg", "invalid"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitUsageErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), `benchcheck: unsupported -agg "invalid" (expected 'median' or 'mean')`)
+	})
+
+	t.Run("accepts normalized mean aggregation", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-head", validDataPath, "-agg", " MEAN ", "-format", "text"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "(aggregation: mean)")
+	})
+
+	t.Run("direct Parse with empty aggregation still defaults to median", func(t *testing.T) {
+		multiSample := `Benchmark_Get_MapCache/Flat-96	1000000	48.0 ns/op	0 B/op	0 allocs/op
+Benchmark_Get_MapCache/Flat-96	1000000	50.0 ns/op	0 B/op	0 allocs/op
+Benchmark_Get_MapCache/Flat-96	1000000	250.0 ns/op	0 B/op	0 allocs/op
+`
+		suite, err := Parse(strings.NewReader(multiSample), "")
+		require.NoError(t, err)
+		res := suite.Results["Benchmark_Get_MapCache/Flat"]
+		require.NotNil(t, res)
+		assert.InDelta(t, 50.0, res.Metrics[UnitNsPerOp], 1e-6)
+	})
+}
+
+func TestCLI_ConflictingAndIdenticalAliasFlags(t *testing.T) {
+	tmpDir := t.TempDir()
+	sample := "Benchmark_Get_MapCache/Flat-96\t1000000\t50.0 ns/op\t0 B/op\t0 allocs/op\n"
+	candPath := writeTempDataFile(t, tmpDir, "cand.golden", sample)
+	basePath := writeTempDataFile(t, tmpDir, "base.golden", sample)
+
+	t.Run("rejects conflicting -candidate and -head", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-candidate", "a.txt", "-head", "b.txt"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitUsageErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), `benchcheck: conflicting candidate flags: -candidate "a.txt" and -head "b.txt"`)
+	})
+
+	t.Run("rejects conflicting -baseline and -base", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-baseline", "a.txt", "-base", "b.txt", "-head", "c.txt"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitUsageErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), `benchcheck: conflicting baseline flags: -baseline "a.txt" and -base "b.txt"`)
+	})
+
+	t.Run("rejects conflicting alias flags even when both files exist", func(t *testing.T) {
+		var stdout1, stderr1 bytes.Buffer
+		code1 := run(
+			[]string{"-candidate", candPath, "-head", basePath},
+			nil,
+			&stdout1,
+			&stderr1,
+		)
+		assert.Equal(t, exitUsageErr, code1)
+		assert.Empty(t, stdout1.String())
+		assert.Contains(t, stderr1.String(), "benchcheck: conflicting candidate flags:")
+
+		var stdout2, stderr2 bytes.Buffer
+		code2 := run(
+			[]string{"-baseline", basePath, "-base", candPath, "-head", candPath},
+			nil,
+			&stdout2,
+			&stderr2,
+		)
+		assert.Equal(t, exitUsageErr, code2)
+		assert.Empty(t, stdout2.String())
+		assert.Contains(t, stderr2.String(), "benchcheck: conflicting baseline flags:")
+	})
+
+	t.Run("accepts identical -candidate and -head", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-candidate", candPath, "-head", candPath, "-format", "text"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "Performance Benchmark & Target Check: PASSED")
+	})
+
+	t.Run("accepts identical -baseline and -base with single candidate flag", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-baseline", basePath, "-base", basePath, "-head", candPath, "-format", "text"},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "Performance Benchmark & Target Check: PASSED")
+	})
+
+	t.Run("accepts identical -baseline and -base with identical -candidate and -head", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{
+				"-candidate", candPath,
+				"-head", candPath,
+				"-baseline", basePath,
+				"-base", basePath,
+				"-format", "text",
+			},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "Performance Benchmark & Target Check: PASSED")
+	})
+}
+
+func TestCLI_EmptyPositionalPaths(t *testing.T) {
+	tmpDir := t.TempDir()
+	baseSample := "Benchmark_Get_MapCache/Flat-96\t1000000\t50.0 ns/op\t0 B/op\t0 allocs/op\n"
+	// 100 ns/op is within DefaultTargets' 120 ns/op budget (+100% vs 50 ns/op baseline).
+	regressedWithinTargetSample := "Benchmark_Get_MapCache/Flat-96\t1000000\t100.0 ns/op\t0 B/op\t0 allocs/op\n"
+	// 180 ns/op violates both DefaultTargets' 120 ns/op budget and relative threshold.
+	regressedOverTargetSample := "Benchmark_Get_MapCache/Flat-96\t500000\t180.0 ns/op\t0 B/op\t0 allocs/op\n"
+
+	basePath := writeTempDataFile(t, tmpDir, "base.golden", baseSample)
+	passingHeadPath := writeTempDataFile(t, tmpDir, "passing_head.golden", baseSample)
+	regressedWithinTargetPath := writeTempDataFile(t, tmpDir, "regressed_within_target.golden", regressedWithinTargetSample)
+	regressedOverTargetPath := writeTempDataFile(t, tmpDir, "regressed_over_target.golden", regressedOverTargetSample)
+
+	cases := []struct {
+		name           string
+		args           []string
+		stdin          string
+		expectedStderr string
+	}{
+		{
+			name:           "empty positional baseline with passing candidate file",
+			args:           []string{"", passingHeadPath},
+			expectedStderr: "benchcheck: positional baseline benchmark file path must not be empty",
+		},
+		{
+			name:           "empty positional baseline with relative regression within targets",
+			args:           []string{"-allow-within-targets=false", "", regressedWithinTargetPath},
+			expectedStderr: "benchcheck: positional baseline benchmark file path must not be empty",
+		},
+		{
+			name:           "empty positional baseline with failing regression candidate file",
+			args:           []string{"", regressedOverTargetPath},
+			expectedStderr: "benchcheck: positional baseline benchmark file path must not be empty",
+		},
+		{
+			name:           "empty positional baseline with stdin candidate",
+			args:           []string{"", "-"},
+			stdin:          baseSample,
+			expectedStderr: "benchcheck: positional baseline benchmark file path must not be empty",
+		},
+		{
+			name:           "empty positional candidate with baseline file",
+			args:           []string{basePath, ""},
+			expectedStderr: "benchcheck: positional candidate benchmark file path must not be empty",
+		},
+		{
+			name:           "both positional baseline and candidate empty",
+			args:           []string{"", ""},
+			expectedStderr: "benchcheck: positional baseline benchmark file path must not be empty",
+		},
+		{
+			name:           "single empty positional candidate",
+			args:           []string{""},
+			expectedStderr: "benchcheck: positional candidate benchmark file path must not be empty",
+		},
+		{
+			name:           "single empty positional candidate with -base flag",
+			args:           []string{"-base", basePath, ""},
+			expectedStderr: "benchcheck: positional candidate benchmark file path must not be empty",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			var stdin io.Reader
+			if tc.stdin != "" {
+				stdin = strings.NewReader(tc.stdin)
+			}
+
+			code := run(tc.args, stdin, &stdout, &stderr)
+
+			assert.Equal(t, exitUsageErr, code)
+			assert.Empty(t, stdout.String())
+			assert.Contains(t, stderr.String(), tc.expectedStderr)
+		})
+	}
+
+	t.Run("non-empty two positional args still detect relative regression", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-allow-within-targets=false", basePath, regressedWithinTargetPath},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitViolation, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "Benchmark_Get_MapCache/Flat")
+	})
+}
+
+func TestCLI_ExplicitEmptyPathFlags(t *testing.T) {
+	tmpDir := t.TempDir()
+	baseSample := "Benchmark_Get_MapCache/Flat-96\t1000000\t50.0 ns/op\t0 B/op\t0 allocs/op\n"
+	regressedWithinTarget := "Benchmark_Get_MapCache/Flat-96\t1000000\t100.0 ns/op\t0 B/op\t0 allocs/op\n"
+
+	basePath := writeTempDataFile(t, tmpDir, "base.golden", baseSample)
+	headPath := writeTempDataFile(t, tmpDir, "head.golden", baseSample)
+	regressedHeadPath := writeTempDataFile(t, tmpDir, "regressed_head.golden", regressedWithinTarget)
+
+	rejectCases := []struct {
+		name           string
+		args           []string
+		expectedStderr string
+	}{
+		{
+			name:           "empty -base flag",
+			args:           []string{"-base", "", "-head", headPath},
+			expectedStderr: "benchcheck: flag -base must not be empty",
+		},
+		{
+			name:           "empty -base flag does not silently skip regression check",
+			args:           []string{"-allow-within-targets=false", "-base", "", "-head", regressedHeadPath},
+			expectedStderr: "benchcheck: flag -base must not be empty",
+		},
+		{
+			name:           "empty -baseline flag",
+			args:           []string{"-baseline", "", "-head", headPath},
+			expectedStderr: "benchcheck: flag -baseline must not be empty",
+		},
+		{
+			name:           "empty -targets flag",
+			args:           []string{"-targets", "", "-head", headPath},
+			expectedStderr: "benchcheck: flag -targets must not be empty",
+		},
+		{
+			name:           "empty -targets flag with -check-targets=false",
+			args:           []string{"-check-targets=false", "-targets", "", "-base", basePath, "-head", headPath},
+			expectedStderr: "benchcheck: flag -targets must not be empty",
+		},
+		{
+			name:           "empty -head flag",
+			args:           []string{"-head", ""},
+			expectedStderr: "benchcheck: flag -head must not be empty",
+		},
+		{
+			name:           "empty -candidate flag",
+			args:           []string{"-candidate", ""},
+			expectedStderr: "benchcheck: flag -candidate must not be empty",
+		},
+		{
+			name:           "empty -head with non-empty -candidate is alias conflict",
+			args:           []string{"-head", "", "-candidate", headPath},
+			expectedStderr: "benchcheck: conflicting candidate flags:",
+		},
+		{
+			name:           "both -head and -candidate empty",
+			args:           []string{"-head", "", "-candidate", ""},
+			expectedStderr: "benchcheck: flag -candidate must not be empty",
+		},
+		{
+			name:           "empty -base with non-empty -baseline is alias conflict",
+			args:           []string{"-base", "", "-baseline", basePath, "-head", headPath},
+			expectedStderr: "benchcheck: conflicting baseline flags:",
+		},
+		{
+			name:           "both -base and -baseline empty",
+			args:           []string{"-base", "", "-baseline", "", "-head", headPath},
+			expectedStderr: "benchcheck: flag -baseline must not be empty",
+		},
+		{
+			name:           "empty -head with positional candidate",
+			args:           []string{"-head", "", headPath},
+			expectedStderr: "benchcheck: flag -head must not be empty",
+		},
+		{
+			name:           "empty -base with two positional args",
+			args:           []string{"-base", "", basePath, headPath},
+			expectedStderr: "benchcheck: flag -base must not be empty",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+
+			code := run(tc.args, nil, &stdout, &stderr)
+
+			assert.Equal(t, exitUsageErr, code)
+			assert.Empty(t, stdout.String())
+			assert.Contains(t, stderr.String(), tc.expectedStderr)
+		})
+	}
+
+	t.Run("permits explicit empty -summary flag", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run(
+			[]string{"-base", basePath, "-head", headPath, "-summary", ""},
+			nil,
+			&stdout,
+			&stderr,
+		)
+
+		assert.Equal(t, exitOK, code)
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "## ✅ Performance Benchmark & Target Check: PASSED")
+	})
+
+	t.Run("whitespace path flag still fails closed on open", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+
+		code := run([]string{"-head", " "}, nil, &stdout, &stderr)
+
+		assert.Equal(t, exitUsageErr, code)
+		assert.Empty(t, stdout.String())
+		assert.Contains(t, stderr.String(), "failed to parse candidate")
+	})
+}
+
+func TestLoadTargets_StrictJSONAndRuleValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	invalidCases := []struct {
+		name        string
+		filename    string
+		content     string
+		expectedErr string
+	}{
+		{
+			name:        "all-typo unknown JSON key",
+			filename:    "all_typo.json",
+			content:     `[{"pattern": "Benchmark_Get_MapCache/Flat", "max_ns_op": 120}]`,
+			expectedErr: "failed to parse targets JSON",
+		},
+		{
+			name:        "partial-typo unknown JSON key",
+			filename:    "partial_typo.json",
+			content:     `[{"pattern": "Benchmark_Get_MapCache/Flat", "max_ns_per_op": 120, "max_bytes_op": 0}]`,
+			expectedErr: "failed to parse targets JSON",
+		},
+		{
+			name:        "trailing second JSON array",
+			filename:    "second_array.json",
+			content:     `[{"pattern": "Benchmark_A", "max_ns_per_op": 100}] [{"pattern": "Benchmark_B", "max_ns_per_op": 50}]`,
+			expectedErr: "failed to parse targets JSON",
+		},
+		{
+			name:        "trailing garbage data",
+			filename:    "trailing_garbage.json",
+			content:     `[{"pattern": "Benchmark_A", "max_ns_per_op": 100}] garbage`,
+			expectedErr: "failed to parse targets JSON",
+		},
+		{
+			name:        "zero-bound rule",
+			filename:    "zero_bound.json",
+			content:     `[{"pattern": "Benchmark_A"}]`,
+			expectedErr: "at least one metric bound",
+		},
+		{
+			name:        "explicit null bound leaves zero bounds",
+			filename:    "null_bound.json",
+			content:     `[{"pattern": "Benchmark_A", "max_ns_per_op": null}]`,
+			expectedErr: "at least one metric bound",
+		},
+		{
+			name:        "negative max_ns_per_op",
+			filename:    "neg_ns.json",
+			content:     `[{"pattern": "Benchmark_A", "max_ns_per_op": -1}]`,
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "negative max_bytes_per_op",
+			filename:    "neg_bytes.json",
+			content:     `[{"pattern": "Benchmark_A", "max_bytes_per_op": -0.5}]`,
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "negative max_allocs_per_op",
+			filename:    "neg_allocs.json",
+			content:     `[{"pattern": "Benchmark_A", "max_allocs_per_op": -1}]`,
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "negative max_heap_bytes_per_entry",
+			filename:    "neg_heap.json",
+			content:     `[{"pattern": "Benchmark_A", "max_heap_bytes_per_entry": -10}]`,
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "negative min_reclaimed_bytes_per_op",
+			filename:    "neg_reclaimed.json",
+			content:     `[{"pattern": "Benchmark_A", "min_reclaimed_bytes_per_op": -1}]`,
+			expectedErr: "must be finite and >= 0",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			path := writeTempDataFile(t, tmpDir, tc.filename, tc.content)
+
+			rules, err := LoadTargets(path)
+
+			require.Error(t, err)
+			assert.Nil(t, rules)
+			assert.ErrorContains(t, err, tc.expectedErr)
+		})
+	}
+
+	t.Run("accepts valid zero bounds with trailing whitespace", func(t *testing.T) {
+		path := writeTempDataFile(
+			t,
+			tmpDir,
+			"valid_zeros.json",
+			`[{"pattern": "Benchmark_Zero", "max_ns_per_op": 0, "max_bytes_per_op": 0, "max_allocs_per_op": 0, "max_heap_bytes_per_entry": 0, "min_reclaimed_bytes_per_op": 0}]`+" \n\t ",
+		)
+
+		rules, err := LoadTargets(path)
+
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+		require.NotNil(t, rules[0].MaxNsPerOp)
+		require.NotNil(t, rules[0].MaxBytesPerOp)
+		require.NotNil(t, rules[0].MaxAllocsPerOp)
+		require.NotNil(t, rules[0].MaxHeapBytesPerEnt)
+		require.NotNil(t, rules[0].MinReclaimedBytesOp)
+		assert.InDelta(t, 0.0, *rules[0].MaxNsPerOp, 1e-6)
+		assert.InDelta(t, 0.0, *rules[0].MaxBytesPerOp, 1e-6)
+		assert.InDelta(t, 0.0, *rules[0].MaxAllocsPerOp, 1e-6)
+		assert.InDelta(t, 0.0, *rules[0].MaxHeapBytesPerEnt, 1e-6)
+		assert.InDelta(t, 0.0, *rules[0].MinReclaimedBytesOp, 1e-6)
+	})
+}
+
+func TestCLI_TargetsValidationFailsClosed(t *testing.T) {
+	tmpDir := t.TempDir()
+	headSample := "Benchmark_Get_MapCache/Flat-96\t1000000\t50.0 ns/op\t0 B/op\t0 allocs/op\n"
+	headPath := writeTempDataFile(t, tmpDir, "head.golden", headSample)
+
+	cases := []struct {
+		name           string
+		filename       string
+		targetsJSON    string
+		expectedStderr string
+	}{
+		{
+			name:           "all-typo unknown key with strict-missing",
+			filename:       "cli_all_typo.json",
+			targetsJSON:    `[{"pattern": "Benchmark_Get_MapCache/Flat", "max_ns_op": 1}]`,
+			expectedStderr: "failed to parse targets JSON",
+		},
+		{
+			name:           "partial-typo unknown key with strict-missing",
+			filename:       "cli_partial_typo.json",
+			targetsJSON:    `[{"pattern": "Benchmark_Get_MapCache/Flat", "max_ns_per_op": 120, "max_allocs_op": 0}]`,
+			expectedStderr: "failed to parse targets JSON",
+		},
+		{
+			name:           "trailing second JSON array",
+			filename:       "cli_second_array.json",
+			targetsJSON:    `[{"pattern": "Benchmark_Get_MapCache/Flat", "max_ns_per_op": 120}] [{"pattern": "Benchmark_Other", "max_ns_per_op": 10}]`,
+			expectedStderr: "failed to parse targets JSON",
+		},
+		{
+			name:           "zero-bound rule with strict-missing",
+			filename:       "cli_zero_bound.json",
+			targetsJSON:    `[{"pattern": "Benchmark_Get_MapCache/Flat"}]`,
+			expectedStderr: "at least one metric bound",
+		},
+		{
+			name:           "negative min_reclaimed_bytes_per_op",
+			filename:       "cli_neg_reclaimed.json",
+			targetsJSON:    `[{"pattern": "Benchmark_Get_MapCache/Flat", "min_reclaimed_bytes_per_op": -1}]`,
+			expectedStderr: "must be finite and >= 0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			targetsPath := writeTempDataFile(t, tmpDir, tc.filename, tc.targetsJSON)
+			var stdout, stderr bytes.Buffer
+
+			code := run(
+				[]string{"-head", headPath, "-targets", targetsPath, "-strict-missing"},
+				nil,
+				&stdout,
+				&stderr,
+			)
+
+			assert.Equal(t, exitUsageErr, code)
+			assert.Empty(t, stdout.String())
+			assert.Contains(t, stderr.String(), tc.expectedStderr)
+		})
+	}
+}
+
+func TestCheckTargetsAndCompareSuites_TargetRuleValidation(t *testing.T) {
+	baseInput := "Benchmark_ArenaRadixCache_Compact-96\t100\t500000 ns/op\t800000 reclaimed-B/op\t500000 B/op\t4 allocs/op\n"
+	// -100% drop in reclaimed-B/op (800000 -> 0) that negative min_reclaimed_bytes_per_op would wrongly waive.
+	candInput := "Benchmark_ArenaRadixCache_Compact-96\t100\t500000 ns/op\t0 reclaimed-B/op\t500000 B/op\t4 allocs/op\n"
+
+	baseSuite, err := Parse(strings.NewReader(baseInput), AggregateMedian)
+	require.NoError(t, err)
+	candSuite, err := Parse(strings.NewReader(candInput), AggregateMedian)
+	require.NoError(t, err)
+
+	invalidRules := []struct {
+		name        string
+		rule        TargetRule
+		expectedErr string
+	}{
+		{
+			name:        "zero-bound rule",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact"},
+			expectedErr: "at least one metric bound",
+		},
+		{
+			name:        "empty pattern",
+			rule:        TargetRule{Pattern: "", MaxNsPerOp: new(float64(1000000))},
+			expectedErr: "empty pattern",
+		},
+		{
+			name:        "whitespace pattern",
+			rule:        TargetRule{Pattern: "   ", MaxNsPerOp: new(float64(1000000))},
+			expectedErr: "empty pattern",
+		},
+		{
+			name:        "invalid regex pattern",
+			rule:        TargetRule{Pattern: "^[unclosed", MaxNsPerOp: new(float64(1000000))},
+			expectedErr: "invalid regex pattern",
+		},
+		{
+			name:        "negative max_ns_per_op",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MaxNsPerOp: new(float64(-1))},
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "negative min_reclaimed_bytes_per_op",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MinReclaimedBytesOp: new(float64(-1))},
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "NaN max_ns_per_op",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MaxNsPerOp: new(math.NaN())},
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "NaN min_reclaimed_bytes_per_op",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MinReclaimedBytesOp: new(math.NaN())},
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "+Inf max_bytes_per_op",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MaxBytesPerOp: new(math.Inf(1))},
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "-Inf max_allocs_per_op",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MaxAllocsPerOp: new(math.Inf(-1))},
+			expectedErr: "must be finite and >= 0",
+		},
+		{
+			name:        "+Inf max_heap_bytes_per_entry",
+			rule:        TargetRule{Pattern: "Benchmark_ArenaRadixCache_Compact", MaxHeapBytesPerEnt: new(math.Inf(1))},
+			expectedErr: "must be finite and >= 0",
+		},
+	}
+
+	for _, tc := range invalidRules {
+		t.Run("CheckTargets rejects "+tc.name, func(t *testing.T) {
+			rep, checkErr := CheckTargets(candSuite, []TargetRule{tc.rule}, false)
+
+			require.Error(t, checkErr)
+			assert.Nil(t, rep)
+			assert.ErrorContains(t, checkErr, tc.expectedErr)
+		})
+
+		t.Run("CompareSuites rejects "+tc.name, func(t *testing.T) {
+			cfg := DefaultComparisonConfig()
+			cfg.AllowWithinTargets = true
+			cfg.TargetRules = []TargetRule{tc.rule}
+
+			rep, cmpErr := CompareSuites(baseSuite, candSuite, cfg)
+
+			require.Error(t, cmpErr)
+			assert.Nil(t, rep)
+			assert.ErrorContains(t, cmpErr, tc.expectedErr)
+		})
+	}
+
+	t.Run("valid zero bounds pass validation and enforce bounds", func(t *testing.T) {
+		zeroSuite, parseErr := Parse(
+			strings.NewReader("Benchmark_Zero-96\t1000\t0.0 ns/op\t0 B/op\t0 allocs/op\t0 heap-B/entry\t0 reclaimed-B/op\n"),
+			AggregateMedian,
+		)
+		require.NoError(t, parseErr)
+
+		zeroRules := []TargetRule{
+			{
+				Pattern:             "Benchmark_Zero",
+				MaxNsPerOp:          new(float64(0)),
+				MaxBytesPerOp:       new(float64(0)),
+				MaxAllocsPerOp:      new(float64(0)),
+				MaxHeapBytesPerEnt:  new(float64(0)),
+				MinReclaimedBytesOp: new(float64(0)),
+			},
+		}
+
+		targetRep, targetErr := CheckTargets(zeroSuite, zeroRules, true)
+		require.NoError(t, targetErr)
+		assert.True(t, targetRep.Passed())
+
+		nonZeroSuite, parseNonZeroErr := Parse(
+			strings.NewReader("Benchmark_Zero-96\t1000\t0.0 ns/op\t1 B/op\t0 allocs/op\t0 heap-B/entry\t0 reclaimed-B/op\n"),
+			AggregateMedian,
+		)
+		require.NoError(t, parseNonZeroErr)
+		violRep, violErr := CheckTargets(nonZeroSuite, zeroRules, true)
+		require.NoError(t, violErr)
+		assert.False(t, violRep.Passed())
+		require.Len(t, violRep.Violations, 1)
+		assert.Equal(t, UnitBytesPerOp, violRep.Violations[0].Metric)
+
+		cfg := DefaultComparisonConfig()
+		cfg.AllowWithinTargets = true
+		cfg.TargetRules = zeroRules
+		cmpRep, cmpErr := CompareSuites(zeroSuite, zeroSuite, cfg)
+		require.NoError(t, cmpErr)
+		assert.True(t, cmpRep.Passed())
+	})
+}
+
+func TestCompareSuites_HigherIsBetterFromZero(t *testing.T) {
+	units := []string{UnitReclaimedBytesOp, "MB/s", "ops/s"}
+
+	for _, unit := range units {
+		t.Run(unit+" improves from 0 to 729144", func(t *testing.T) {
+			baseInput := "Benchmark_HigherIsBetter-96\t100\t500000 ns/op\t0 " + unit + "\t0 B/op\t0 allocs/op\n"
+			candInput := "Benchmark_HigherIsBetter-96\t100\t500000 ns/op\t729144 " + unit + "\t0 B/op\t0 allocs/op\n"
+
+			baseSuite, err := Parse(strings.NewReader(baseInput), AggregateMedian)
+			require.NoError(t, err)
+			candSuite, err := Parse(strings.NewReader(candInput), AggregateMedian)
+			require.NoError(t, err)
+
+			rep, err := CompareSuites(baseSuite, candSuite, DefaultComparisonConfig())
+			require.NoError(t, err)
+			assert.True(t, rep.Passed())
+			assert.Empty(t, rep.Regressions)
+
+			cmp := rep.Comparisons["Benchmark_HigherIsBetter"]
+			require.NotNil(t, cmp)
+			delta := cmp.Deltas[unit]
+			assert.Equal(t, DirectionHigherIsBetter, delta.Direction)
+			assert.True(t, math.IsInf(delta.RelChange, 1))
+			assert.False(t, delta.Regressed)
+			assert.InDelta(t, 729144.0, delta.AbsDelta, 1e-6)
+
+			md := FormatMarkdown(candSuite, AggregateMedian, nil, rep)
+			assert.Contains(t, md, unit+": 0 → 729144 (+729144)")
+			assert.NotContains(t, md, unit+": 0 → 729144 (0.0%)")
+		})
+
+		t.Run(unit+" unchanged from 0 to 0", func(t *testing.T) {
+			input := "Benchmark_HigherIsBetter-96\t100\t500000 ns/op\t0 " + unit + "\t0 B/op\t0 allocs/op\n"
+
+			baseSuite, err := Parse(strings.NewReader(input), AggregateMedian)
+			require.NoError(t, err)
+			candSuite, err := Parse(strings.NewReader(input), AggregateMedian)
+			require.NoError(t, err)
+
+			rep, err := CompareSuites(baseSuite, candSuite, DefaultComparisonConfig())
+			require.NoError(t, err)
+			assert.True(t, rep.Passed())
+			assert.Empty(t, rep.Regressions)
+
+			cmp := rep.Comparisons["Benchmark_HigherIsBetter"]
+			require.NotNil(t, cmp)
+			delta := cmp.Deltas[unit]
+			assert.Equal(t, DirectionHigherIsBetter, delta.Direction)
+			assert.False(t, math.IsInf(delta.RelChange, 0))
+			assert.InDelta(t, 0.0, delta.RelChange, 1e-6)
+			assert.False(t, delta.Regressed)
+
+			md := FormatMarkdown(candSuite, AggregateMedian, nil, rep)
+			assert.Contains(t, md, unit+": 0 → 0 (0.0%)")
+		})
+	}
+}
+
+type mockWriteCloser struct {
+	buf      bytes.Buffer
+	writeErr error
+	closeErr error
+	closed   bool
+}
+
+func (m *mockWriteCloser) Write(p []byte) (int, error) {
+	if m.writeErr != nil {
+		return 0, m.writeErr
+	}
+	return m.buf.Write(p)
+}
+
+func (m *mockWriteCloser) Close() error {
+	m.closed = true
+	return m.closeErr
+}
+
+func TestWriteStringAndClose(t *testing.T) {
+	t.Run("propagates close error when write succeeds", func(t *testing.T) {
+		closeErr := errors.New("close failed")
+		w := &mockWriteCloser{closeErr: closeErr}
+
+		err := writeStringAndClose(w, "summary content\n")
+
+		require.ErrorIs(t, err, closeErr)
+		assert.True(t, w.closed)
+		assert.Equal(t, "summary content\n", w.buf.String())
+	})
+
+	t.Run("preserves write error when both write and close fail", func(t *testing.T) {
+		writeErr := errors.New("write failed")
+		closeErr := errors.New("close failed")
+		w := &mockWriteCloser{writeErr: writeErr, closeErr: closeErr}
+
+		err := writeStringAndClose(w, "summary content\n")
+
+		require.ErrorIs(t, err, writeErr)
+		require.NotErrorIs(t, err, closeErr)
+		assert.True(t, w.closed)
+	})
+
+	t.Run("succeeds when both write and close succeed", func(t *testing.T) {
+		w := &mockWriteCloser{}
+
+		err := writeStringAndClose(w, "summary content\n")
+
+		require.NoError(t, err)
+		assert.True(t, w.closed)
+		assert.Equal(t, "summary content\n", w.buf.String())
+	})
+}
+
+func TestAppendSummaryFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	summaryPath := filepath.Join(tmpDir, "summary.md")
+
+	require.NoError(t, appendSummaryFile(summaryPath, "first line\n"))
+	require.NoError(t, appendSummaryFile(summaryPath, "second line\n"))
+
+	data, err := os.ReadFile(summaryPath)
+	require.NoError(t, err)
+	assert.Equal(t, "first line\nsecond line\n", string(data))
 }

@@ -132,7 +132,7 @@ func (c *radixCache[V]) notifyEvict(evictQ *evictCallbackQueue[V], key string, v
 
 func (c *radixCache[V]) notifyReplaced(evictQ *evictCallbackQueue[V], key string, oldValue V, oldSize uint64) {
 	c.evictionsReplaced++
-	c.evictedWeightReplaced += oldSize
+	c.evictedWeightReplaced = saturatingAddUint64(c.evictedWeightReplaced, oldSize)
 	if c.onEvictValue != nil || c.onEvictEntry != nil {
 		evictQ.enqueue(key, oldValue, EvictionReasonReplaced)
 	}
@@ -346,6 +346,10 @@ func (c *radixCache[V]) checkInvariants() {
 
 	// INVARIANT 5: Tree traversal & bijection checks
 	c.checkTreeInvariants()
+
+	if c.recyclingForPut || c.recycleLen != 0 || c.recycleNodes != ([2]*radixNode[V]{}) {
+		panic("radixCache invariant violation: recycleNodes not cleared after Put")
+	}
 
 	c.checkTelemetryInvariants(c.len)
 }
@@ -622,11 +626,11 @@ func (c *radixCache[V]) eraseInternalWithKey(evictQ *evictCallbackQueue[V], node
 	}
 	deletedEntry := node.value
 	evictedSize := node.size
-	c.onEntryDeleted(evictedSize)
 	c.currentSize -= evictedSize
 	node.size = 0
 
 	c.remove(node)
+	c.onEntryDeleted(evictedSize, c.len)
 	var zero V
 	node.value = zero
 	node.hasValue = false
@@ -667,10 +671,10 @@ func (c *radixCache[V]) sweepAndUnlink(evictQ *evictCallbackQueue[V], node *radi
 			}
 			evictedVal := curr.value
 			evictedSize := curr.size
-			c.onEntryDeleted(evictedSize)
 			c.currentSize -= evictedSize
 			curr.size = 0
 			c.remove(curr)
+			c.onEntryDeleted(evictedSize, c.len)
 			curr.value = zero
 			curr.hasValue = false
 			c.notifyEvict(evictQ, key, evictedVal, evictedSize, EvictionReasonDeleted)
@@ -841,6 +845,7 @@ func (c *radixCache[V]) Put(key string, value V) ([]V, error) {
 	if exists {
 		evictedValues, reclaimedPrePut = c.updateExistingOnPutLocked(&evictQ, node, key, value, valueSize, sizeBefore, pressure)
 	} else {
+		prevZeroWatermark, prevLenWatermark := c.lastReclaimedZeroCount, c.lastReclaimedLen
 		c.recyclingForPut = true
 		// Evict from the LRU tail before inserting into the trie to avoid redundant node splits and merges.
 		for c.shouldEvictPreInsertOnPut(valueSize, c.maxSize, c.currentSize, c.len, evictedPrePut) && c.tail != nil {
@@ -865,6 +870,9 @@ func (c *radixCache[V]) Put(key string, value V) ([]V, error) {
 		c.putInserted++
 		c.onEntryPut(c.len, valueSize)
 		c.currentSize += valueSize
+		if valueSize == 0 && evictedPrePut {
+			c.reconcileZeroPutWatermarksAfterEvict(prevZeroWatermark, prevLenWatermark, c.len, c.currentSize < sizeBefore)
+		}
 	}
 
 	if c.needsMutationReclaim(reclaimedPrePut, c.currentSize, sizeBefore, pressure) {
@@ -992,11 +1000,12 @@ func (c *radixCache[V]) replaceResizeOrEvictLocked(evictQ *evictCallbackQueue[V]
 		c.currentSize += sizeDelta
 		return evictedAny, false
 	}
-	if c.shouldEvictOnZeroWeightShrink(oldSize, newSize, c.maxSize) && c.tail != nil && c.tail != node {
+	hadZeroCap := c.shouldEvictOnZeroWeightShrink(oldSize, newSize, c.maxSize)
+	c.onEntrySizeUpdated(oldSize, newSize)
+	if hadZeroCap && c.tail != nil && c.tail != node {
 		c.evictOne(evictQ)
 		evictedAny = true
 	}
-	c.onEntrySizeUpdated(oldSize, newSize)
 	c.currentSize -= oldSize - newSize
 	return evictedAny, false
 }
@@ -1058,11 +1067,13 @@ func (c *radixCache[V]) evictAllForClearLocked(evictQ *evictCallbackQueue[V]) {
 	}
 	if c.onEvictValue == nil && c.onEvictEntry == nil {
 		c.evictionsDeleted += uint64(c.len)
-		c.evictedWeightDeleted += c.currentSize
+		c.evictedWeightDeleted = saturatingAddUint64(c.evictedWeightDeleted, c.currentSize)
 		var zero V
+		remaining := c.len
 		for curr := c.head; curr != nil; {
 			next := curr.next
-			c.onEntryDeleted(curr.size)
+			remaining--
+			c.onEntryDeleted(curr.size, remaining)
 			curr.size = 0
 			curr.value = zero
 			curr.hasValue = false
@@ -1081,9 +1092,9 @@ func (c *radixCache[V]) evictAllForClearLocked(evictQ *evictCallbackQueue[V]) {
 		}
 		evictedVal := curr.value
 		evictedSize := curr.size
-		c.onEntryDeleted(evictedSize)
 		c.currentSize -= evictedSize
 		c.remove(curr)
+		c.onEntryDeleted(evictedSize, c.len)
 		curr.value = zero
 		curr.hasValue = false
 		curr.size = 0

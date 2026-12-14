@@ -17,6 +17,7 @@ package lru
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"slices"
@@ -2721,8 +2722,10 @@ func TestArenaRadix_CacheLineLayoutAndStructAlignment(t *testing.T) {
 		"arenaRadix.mu must be separated from arenaRadix.nodes by at least 64 bytes")
 
 	// Act & Assert 2: Characterize pressureState atomic counter packing:
-	// peekHits, peekMisses, and putRejectedOversized are packed contiguously (8 bytes apart)
-	// in the same 64-byte cache line, and arenaHashFallbacks shares a 64-byte cache line with pressureWriteMu.
+	// peekHits, peekMisses, putRejectedOversized, arenaHashFallbacks, lastSampledPressureBits,
+	// and pressureWriteMu are packed contiguously within a single 64-byte span (pressureWriteMu
+	// sits 16 bytes after arenaHashFallbacks and < 64 bytes after peekHits). On 64-bit targets,
+	// arenaHashFallbacks and pressureWriteMu also fall in the same struct-relative 64-byte bucket.
 	peekHitsOff := unsafe.Offsetof(mc.peekHits)
 	peekMissesOff := unsafe.Offsetof(mc.peekMisses)
 	rejectedOff := unsafe.Offsetof(mc.putRejectedOversized)
@@ -2734,8 +2737,14 @@ func TestArenaRadix_CacheLineLayoutAndStructAlignment(t *testing.T) {
 		"peekHits and peekMisses sit in the same 64-byte cache line")
 	assert.Equal(t, peekHitsOff/cacheLineSize, rejectedOff/cacheLineSize,
 		"peekHits and putRejectedOversized sit in the same 64-byte cache line")
-	assert.Equal(t, fallbacksOff/cacheLineSize, pressureMuOff/cacheLineSize,
-		"arenaHashFallbacks and pressureWriteMu sit in the same 64-byte cache line")
+	assert.Equal(t, uintptr(16), pressureMuOff-fallbacksOff,
+		"pressureWriteMu sits 16 bytes after arenaHashFallbacks (separated only by lastSampledPressureBits)")
+	assert.Less(t, pressureMuOff-peekHitsOff, cacheLineSize,
+		"peekHits through pressureWriteMu span less than a single 64-byte cache line")
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		assert.Equal(t, fallbacksOff/cacheLineSize, pressureMuOff/cacheLineSize,
+			"on 64-bit targets, arenaHashFallbacks and pressureWriteMu sit in the same struct-relative 64-byte bucket")
+	}
 
 	t.Logf("Layout offsets (bytes): mapCache{index=%d, mu=%d, peekHits=%d, peekMisses=%d, pressureWriteMu=%d} | radixCache{root=%d, mu=%d} | arenaRadix{nodes=%d, mu=%d}",
 		unsafe.Offsetof(mc.index), unsafe.Offsetof(mc.mu), peekHitsOff, peekMissesOff, pressureMuOff,
@@ -3987,5 +3996,578 @@ func TestArenaRadix_InPlaceSiblingPrefixCollapseAndPutPrefixSpanHandoff(t *testi
 		eID, ok := c5.nodeMapGet(c5.hashKey("E_coalesced_20_bytes"))
 		require.True(t, ok)
 		assert.Zero(t, int(c5.nodes[eID].prefixOff))
+	})
+}
+
+func setupContiguousPrefixSlackCache(t *testing.T, extraOpts ...Option) *arenaRadix[int] {
+	t.Helper()
+	opts := append([]Option{WithInvariantChecking(true)}, extraOpts...)
+	c := NewArenaRadixCache[int](100, opts...).(*arenaRadix[int])
+	_, err := c.Put("anchor/keep", 0)
+	require.NoError(t, err)
+
+	bigKeys := make([]string, 5)
+	for i := range bigKeys {
+		bigKeys[i] = fmt.Sprintf("big_%d/%s", i, strings.Repeat("x", 64*1024))
+		_, err = c.Put(bigKeys[i], i+1)
+		require.NoError(t, err)
+	}
+	for _, k := range bigKeys {
+		_, ok := c.Delete(k)
+		require.True(t, ok)
+	}
+	for i := range bigKeys {
+		_, err = c.Put(fmt.Sprintf("tiny_%d", i), 100+i)
+		require.NoError(t, err)
+	}
+	require.Equal(t, nilNode, c.freeHead, "all freed node slots must be reused so freeHead == nilNode")
+	require.Equal(t, c.peakEntryLen, c.len, "len must equal peakEntryLen to exercise contiguous prefix slack path")
+	require.Less(t, c.deletedSinceCompact, minChurnCompactDeletes)
+	require.Greater(t, cap(c.prefixArena), 64*1024)
+	return c
+}
+
+func TestArenaRadix_CompactReclaimsContiguousPrefixArenaSlack(t *testing.T) {
+	t.Run("ExplicitCompactReclaimsDeadPrefixArenaWhenNodesContiguous", func(t *testing.T) {
+		c := setupContiguousPrefixSlackCache(t)
+
+		c.Compact()
+
+		assert.Len(t, c.prefixArena, c.livePrefixBytes)
+		assert.Equal(t, c.livePrefixBytes, cap(c.prefixArena))
+		assert.Less(t, cap(c.prefixArena), 1024)
+		assert.Equal(t, uint64(1), c.Stats().CompactionsExplicit)
+
+		// Second Compact must be a 0-alloc idempotent no-op.
+		allocs := testing.AllocsPerRun(50, func() {
+			c.Compact()
+		})
+		assert.Zero(t, allocs)
+		assert.Equal(t, uint64(1), c.Stats().CompactionsExplicit)
+	})
+
+	t.Run("Tier1EvaluateMemoryPressureReclaimsContiguousPrefixSlack", func(t *testing.T) {
+		pressure := 0.0
+		c := setupContiguousPrefixSlackCache(t, WithPressureFunc(func() float64 { return pressure }))
+		pressure = 0.80
+
+		evicted := c.EvaluateMemoryPressure()
+
+		assert.Empty(t, evicted)
+		assert.Len(t, c.prefixArena, c.livePrefixBytes)
+		assert.Equal(t, c.livePrefixBytes, cap(c.prefixArena))
+		assert.Less(t, cap(c.prefixArena), 1024)
+		assert.Equal(t, uint64(1), c.Stats().CompactionsPressureTier1)
+	})
+
+	t.Run("ExposedKeysRemainImmutableAcrossDeleteReuseAndCompact", func(t *testing.T) {
+		c := NewArenaRadixCache[int](100, WithInvariantChecking(true)).(*arenaRadix[int])
+		_, err := c.Put("anchor/keep", 0)
+		require.NoError(t, err)
+		bigA := "big_a_" + strings.Repeat("A", 64*1024)
+		bigB := "big_b_" + strings.Repeat("B", 64*1024)
+		_, err = c.Put(bigA, 1)
+		require.NoError(t, err)
+		_, err = c.Put(bigB, 2)
+		require.NoError(t, err)
+
+		var exposed []string
+		for k := range c.Keys() {
+			exposed = append(exposed, k)
+		}
+		require.True(t, c.prefixExposed.Load())
+
+		_, ok := c.Delete(bigA)
+		require.True(t, ok)
+		_, ok = c.Delete(bigB)
+		require.True(t, ok)
+		_, err = c.Put("tiny_a", 10)
+		require.NoError(t, err)
+		_, err = c.Put("tiny_b", 20)
+		require.NoError(t, err)
+		require.Equal(t, nilNode, c.freeHead)
+
+		c.Compact()
+
+		assert.False(t, c.prefixExposed.Load())
+		assert.Equal(t, c.livePrefixBytes, cap(c.prefixArena))
+		assert.Less(t, cap(c.prefixArena), 1024)
+		assert.ElementsMatch(t, []string{"anchor/keep", bigA, bigB}, exposed, "exposed strings must remain immutable")
+	})
+
+	t.Run("LargeKeySplitsMergesAndEvictEntryImmutability", func(t *testing.T) {
+		var evictedKeys []string
+		c := NewArenaRadixCache[int](5, WithInvariantChecking(true), WithOnEvictEntry(func(k string, _ int, _ EvictionReason) {
+			evictedKeys = append(evictedKeys, k)
+		})).(*arenaRadix[int])
+
+		p70k := strings.Repeat("a", 70000)
+		k1 := p70k + strings.Repeat("b", 70000) // 140,000B (> nodeKeyLenMask 131,071)
+		k2 := p70k + "c"                        // splits k1 at lcp=70,000 (>= 65,535), remLen=70,000 (>= 65,535)
+		k3 := strings.Repeat("a", 66000) + "d"  // splits p70k at lcp=66,000 (>= 65,535), remLen=4,000 (< 65,535)
+		k4 := strings.Repeat("a", 100) + "e"    // splits 66,000 at lcp=100 (< 65,535), remLen=65,900 (>= 65,535)
+		k5 := strings.Repeat("a", 50) + "f"     // splits 100 at lcp=50 (< 65,535), remLen=50 (< 65,535)
+
+		for i, k := range []string{k1, k2, k3, k4, k5} {
+			_, err := c.Put(k, i+1)
+			require.NoError(t, err)
+		}
+		for i, k := range []string{k1, k2, k3, k4, k5} {
+			v, ok := c.Get(k)
+			require.True(t, ok)
+			assert.Equal(t, i+1, v)
+		}
+
+		// Evict k1 and k2 via capacity pressure; overwrite with short keys; compact; verify evictedKeys stayed intact.
+		_, err := c.Put("short_1", 101)
+		require.NoError(t, err)
+		_, err = c.Put("short_2", 102)
+		require.NoError(t, err)
+		c.Compact()
+
+		require.Len(t, evictedKeys, 2)
+		assert.Equal(t, k1, evictedKeys[0])
+		assert.Equal(t, k2, evictedKeys[1])
+
+		// Merge back across the 65,535B boundary by deleting k4 and k5, leaving k3.
+		_, ok := c.Delete(k4)
+		require.True(t, ok)
+		_, ok = c.Delete(k5)
+		require.True(t, ok)
+		v3, ok := c.Get(k3)
+		require.True(t, ok)
+		assert.Equal(t, 3, v3)
+		c.Compact()
+		assert.Equal(t, c.livePrefixBytes, cap(c.prefixArena))
+	})
+
+	t.Run("CappedPrefixArenaCapPreventsIntOverflowNearLimit", func(t *testing.T) {
+		limit := uint64(maxPrefixArenaBytes)
+		assert.Equal(t, maxPrefixArenaBytes, cappedPrefixArenaCap(limit, limit*2))
+		assert.Equal(t, maxPrefixArenaBytes, cappedPrefixArenaCap(limit-10, math.MaxUint64))
+		assert.Equal(t, 2048, cappedPrefixArenaCap(1000, 2048))
+		assert.Equal(t, 3000, cappedPrefixArenaCap(3000, 2048))
+		assert.PanicsWithValue(t, "arena radix prefix capacity exceeded limit", func() {
+			_ = cappedPrefixArenaCap(limit+1, limit+1)
+		})
+	})
+}
+
+func TestArenaRadix_PutOversizedKeyWeighedBeforeLimitPanic(t *testing.T) {
+	c := NewArenaRadixCache[int](
+		8,
+		WithInvariantChecking(true),
+		WithWeigher(func(key string, _ int) uint64 { return uint64(len(key)) }),
+	).(*arenaRadix[int])
+
+	// End-to-end Put with a key-length-aware weigher returns ErrInvalidEntrySize and increments counter.
+	evicted, err := c.Put("oversized-key", 1)
+	assert.Nil(t, evicted)
+	require.ErrorIs(t, err, ErrInvalidEntrySize)
+	assert.Equal(t, uint64(1), c.Stats().PutRejectedOversized)
+
+	// Directly verify validatePutSizeAndKeyLimit enforces ErrInvalidEntrySize BEFORE the
+	// maxPrefixArenaBytes panic guard (without allocating a 4 GiB key).
+	oversizedKeyLen := maxPrefixArenaBytes - 3
+	err = c.validatePutSizeAndKeyLimit(oversizedKeyLen, uint64(oversizedKeyLen), uint64(maxPrefixArenaBytes))
+	require.ErrorIs(t, err, ErrInvalidEntrySize)
+	assert.Equal(t, uint64(2), c.Stats().PutRejectedOversized)
+
+	// Exact maxPrefixArenaBytes-4 key length with valid weight passes without panicking.
+	require.NoError(t, c.validatePutSizeAndKeyLimit(maxPrefixArenaBytes-4, 8, uint64(maxPrefixArenaBytes)))
+	assert.Equal(t, uint64(2), c.Stats().PutRejectedOversized)
+
+	// Weight <= maxSize but key length exceeding maxPrefixArenaBytes-4 panics cleanly and does
+	// not increment PutRejectedOversized.
+	assert.PanicsWithValue(t, "arena radix prefix capacity exceeded limit", func() {
+		_ = c.validatePutSizeAndKeyLimit(oversizedKeyLen, 8, uint64(maxPrefixArenaBytes))
+	})
+	assert.Equal(t, uint64(2), c.Stats().PutRejectedOversized)
+
+	// Small synthetic limit check confirms ordering holds generically.
+	err = c.validatePutSizeAndKeyLimit(20, 9, 16)
+	require.ErrorIs(t, err, ErrInvalidEntrySize)
+	assert.Equal(t, uint64(3), c.Stats().PutRejectedOversized)
+	assert.PanicsWithValue(t, "arena radix prefix capacity exceeded limit", func() {
+		_ = c.validatePutSizeAndKeyLimit(20, 8, 16)
+	})
+	assert.Equal(t, uint64(3), c.Stats().PutRejectedOversized)
+}
+
+func assertExposedKeysImmutableAfterChurn(t *testing.T, c *arenaRadix[int], exposed, expected []string) {
+	t.Helper()
+	for i := range 8 {
+		k := fmt.Sprintf("churn_%d_%s", i, strings.Repeat("Q", 128))
+		_, err := c.Put(k, 500+i)
+		require.NoError(t, err)
+	}
+	for i := range 8 {
+		_, ok := c.Delete(fmt.Sprintf("churn_%d_%s", i, strings.Repeat("Q", 128)))
+		require.True(t, ok)
+	}
+	assert.ElementsMatch(t, expected, exposed, "exposed zero-copy keys must remain immutable after prefixArena rebuild and subsequent churn")
+}
+
+func runSplitRebuildCase(t *testing.T, lcp, remLen int, exposeKeys, pinChild, viaSlowDispatch bool) {
+	t.Helper()
+	c := NewArenaRadixCache[int](100, WithInvariantChecking(true)).(*arenaRadix[int])
+
+	companionSmall := "k_anchor/small"
+	companionLarge := "zz_" + strings.Repeat("Z", 70000)
+	tempKey := "m_temp_span_key"
+	targetKey := strings.Repeat("a", lcp) + strings.Repeat("b", remLen)
+	siblingKey := targetKey[:lcp] + "c"
+
+	for _, entry := range []struct {
+		k string
+		v int
+	}{
+		{companionSmall, 1},
+		{tempKey, 2},
+		{companionLarge, 3},
+		{targetKey, 42},
+	} {
+		_, err := c.Put(entry.k, entry.v)
+		require.NoError(t, err)
+	}
+
+	// Create a real freePrefixSpan so we verify rebuild clears freePrefixSpans cleanly.
+	_, ok := c.Delete(tempKey)
+	require.True(t, ok)
+	require.Positive(t, c.freePrefixCount)
+
+	var exposed []string
+	if exposeKeys {
+		for k := range c.Keys() {
+			exposed = append(exposed, k)
+		}
+		require.True(t, c.prefixExposed.Load())
+	}
+
+	childID, prevID, nextID := c.findChildWithPrev(c.root, targetKey[0])
+	require.NotEqual(t, nilNode, childID)
+	require.Equal(t, lcp+remLen, c.nodePrefixLen(childID))
+	childTagBefore := c.nodes[childID].hashTag21()
+	if pinChild {
+		c.nodes[childID].prefixFlags |= prefixFlagPinned
+	}
+
+	oldArenaPtr := &c.prefixArena[0]
+	liveBefore := c.livePrefixBytes
+	splitNodeID := c.allocateNode()
+	c.putPrefixSpan = prefixSpan{off: 0, len: 1}
+
+	if viaSlowDispatch {
+		c.splitNodePrefixSlowWithLimitLocked(childID, splitNodeID, lcp+remLen, lcp, remLen, true, uint64(liveBefore+100))
+	} else {
+		c.rebuildPrefixArenaWithSplitLocked(childID, splitNodeID, lcp, remLen, prefixSpanBytes(lcp), prefixSpanBytes(remLen))
+	}
+
+	// Complete tree linkage identically to insertNode.
+	c.nodes[splitNodeID].setKeyLen(lcp)
+	c.linkChildAt(c.root, prevID, nextID, splitNodeID)
+	c.nodes[childID].parent = splitNodeID
+	c.nodes[childID].sibling = nilNode
+	c.nodes[splitNodeID].child = childID
+
+	newLeafID := c.allocateNode()
+	c.setNodePrefix(newLeafID, "c")
+	c.nodes[newLeafID].value = 99
+	c.nodes[newLeafID].keyLenAndFlags = uint32(min(len(siblingKey), int(nodeKeyLenMask))) | nodeHasValueBit
+	c.nodes[newLeafID].size = 1
+	c.nodes[newLeafID].parent = splitNodeID
+	c.nodes[childID].sibling = newLeafID
+	c.pushFront(newLeafID)
+	c.currentSize++
+	c.putInserted++
+	c.onEntryPut(c.len, 1)
+	c.recordNodeMapInsertLocked(c.hashKey(siblingKey), newLeafID)
+
+	assert.False(t, c.prefixExposed.Load())
+	assert.Zero(t, c.freePrefixCount)
+	assert.Equal(t, prefixSpan{}, c.putPrefixSpan)
+	assert.NotSame(t, oldArenaPtr, &c.prefixArena[0], "rebuild must allocate a fresh backing slice")
+	assert.Equal(t, childTagBefore, c.nodes[childID].hashTag21(), "hashTag21 upper bits must survive split rebuild")
+	c.checkInvariants()
+
+	for _, want := range []struct {
+		k string
+		v int
+	}{
+		{companionSmall, 1},
+		{companionLarge, 3},
+		{targetKey, 42},
+		{siblingKey, 99},
+	} {
+		got, found := c.Get(want.k)
+		require.True(t, found)
+		assert.Equal(t, want.v, got)
+	}
+	assert.Zero(t, c.Stats().ArenaHashFallbacks)
+
+	if exposeKeys {
+		assertExposedKeysImmutableAfterChurn(t, c, exposed, []string{companionSmall, companionLarge, targetKey})
+	}
+}
+
+func runMergeRebuildCase(t *testing.T, len1, len2 int, exposeKeys, viaSlowDispatch bool) {
+	t.Helper()
+	c := NewArenaRadixCache[int](100, WithInvariantChecking(true)).(*arenaRadix[int])
+
+	companionSmall := "k_anchor/keep"
+	companionLarge := "zz_" + strings.Repeat("Z", 70000)
+	tempKey := "m_temp_span_key"
+	p1 := strings.Repeat("a", len1)
+	kMain := p1 + strings.Repeat("b", len2)
+
+	for _, entry := range []struct {
+		k string
+		v int
+	}{
+		{companionSmall, 1},
+		{tempKey, 2},
+		{companionLarge, 3},
+		{p1, 10},
+		{kMain, 42},
+	} {
+		_, err := c.Put(entry.k, entry.v)
+		require.NoError(t, err)
+	}
+
+	_, ok := c.Delete(tempKey)
+	require.True(t, ok)
+	require.Positive(t, c.freePrefixCount)
+
+	var exposed []string
+	if exposeKeys {
+		for k := range c.Keys() {
+			exposed = append(exposed, k)
+		}
+		require.True(t, c.prefixExposed.Load())
+	}
+
+	currID, ok := c.nodeMapGet(c.hashKey(p1))
+	require.True(t, ok)
+	onlyChildID, ok := c.nodeMapGet(c.hashKey(kMain))
+	require.True(t, ok)
+	require.Equal(t, currID, c.nodes[onlyChildID].parent)
+	require.Equal(t, onlyChildID, c.nodes[currID].child)
+	require.Equal(t, nilNode, c.nodes[onlyChildID].sibling)
+	childTagBefore := c.nodes[onlyChildID].hashTag21()
+
+	// Remove p1's value without compressing yet so currID is an empty single-child routing node.
+	p1Size := c.nodes[currID].size
+	c.removeOrPromoteNodeMapLocked(c.hashKey(p1), currID)
+	c.recordEviction(EvictionReasonDeleted, p1Size)
+	c.currentSize -= p1Size
+	c.remove(currID)
+	c.onEntryDeleted(p1Size, c.len)
+	c.nodes[currID].value = 0
+	c.nodes[currID].setHasValue(false)
+	c.nodes[currID].size = 0
+	c.nodeMapDirty = true
+
+	oldArenaPtr := &c.prefixArena[0]
+	liveBefore := c.livePrefixBytes
+	totalLen := len1 + len2
+	c.putPrefixSpan = prefixSpan{off: 0, len: 1}
+
+	if viaSlowDispatch {
+		c.mergeNodePrefixesSlowWithLimitLocked(currID, onlyChildID, len1, len2, totalLen, uint64(liveBefore+100))
+	} else {
+		c.rebuildPrefixArenaWithMergeLocked(currID, onlyChildID, totalLen, prefixSpanBytes(totalLen))
+	}
+
+	parentID := c.nodes[currID].parent
+	c.nodes[onlyChildID].parent = parentID
+	c.replaceChild(parentID, currID, onlyChildID)
+	c.freeNode(currID)
+
+	assert.False(t, c.prefixExposed.Load())
+	assert.Zero(t, c.freePrefixCount)
+	assert.Equal(t, prefixSpan{}, c.putPrefixSpan)
+	assert.NotSame(t, oldArenaPtr, &c.prefixArena[0], "rebuild must allocate a fresh backing slice")
+	assert.Equal(t, childTagBefore, c.nodes[onlyChildID].hashTag21(), "hashTag21 upper bits must survive merge rebuild")
+	assert.Equal(t, totalLen, c.nodePrefixLen(onlyChildID))
+	assert.Equal(t, kMain, c.nodePrefix(onlyChildID))
+	c.checkInvariants()
+
+	for _, want := range []struct {
+		k string
+		v int
+	}{
+		{companionSmall, 1},
+		{companionLarge, 3},
+		{kMain, 42},
+	} {
+		got, found := c.Get(want.k)
+		require.True(t, found)
+		assert.Equal(t, want.v, got)
+	}
+	assert.Zero(t, c.Stats().ArenaHashFallbacks)
+
+	if exposeKeys {
+		assertExposedKeysImmutableAfterChurn(t, c, exposed, []string{companionSmall, companionLarge, p1, kMain})
+	}
+}
+
+func TestArenaRadix_RebuildPrefixArenaSplitAndMerge(t *testing.T) {
+	t.Run("TransientLimitAnd32BitOverflowGuard", func(t *testing.T) {
+		limit := uint64(maxPrefixArenaBytes)
+		assert.False(t, exceedsTransientPrefixLimit(0, limit, limit))
+		assert.True(t, exceedsTransientPrefixLimit(0, limit+1, limit))
+		assert.False(t, exceedsTransientPrefixLimit(maxPrefixArenaBytes-10, 10, limit))
+		assert.True(t, exceedsTransientPrefixLimit(maxPrefixArenaBytes-10, 11, limit))
+
+		// Simulate 32-bit int32 overflow case: oldLen = MaxInt32-4 split into two large halves
+		// yields needed1 + needed2 = MaxInt32 + 4, which would overflow signed int32 if added in int.
+		const oldLen32 = math.MaxInt32 - 4
+		needed1 := prefixSpanBytes(100_000)
+		needed2 := prefixSpanBytes(oldLen32 - 100_000)
+		neededTotal := uint64(needed1) + uint64(needed2)
+		assert.Equal(t, uint64(math.MaxInt32)+4, neededTotal)
+		assert.True(t, exceedsTransientPrefixLimit(math.MaxInt32, neededTotal, uint64(math.MaxInt32)))
+
+		// Verify pre-insert prefix headroom reserves 12B + worst-case merge headers.
+		gotPreInsertLimit := maxPrefixPreInsertLimit
+		assert.Equal(t, uint64(maxPrefixArenaBytes)-12-maxPrefixMergeHeadroom, gotPreInsertLimit)
+	})
+
+	t.Run("SplitLargeToLargeAndLargeExposed", func(t *testing.T) {
+		runSplitRebuildCase(t, 70000, 70000, true, false, true)
+	})
+
+	t.Run("SplitLargeToLargeAndSmallExposed", func(t *testing.T) {
+		runSplitRebuildCase(t, 70000, 1000, true, false, true)
+	})
+
+	t.Run("SplitLargeToLargeAndSmallPinnedDirect", func(t *testing.T) {
+		runSplitRebuildCase(t, 70000, 1000, false, true, false)
+	})
+
+	t.Run("SplitLargeToSmallAndLargeExposed", func(t *testing.T) {
+		runSplitRebuildCase(t, 1000, 70000, true, false, true)
+	})
+
+	t.Run("SplitRebuildPanicsBeforeMutatingWhenPostLiveExceedsLimit", func(t *testing.T) {
+		c := NewArenaRadixCache[int](100, WithInvariantChecking(true)).(*arenaRadix[int])
+		targetKey := strings.Repeat("a", 70000) + strings.Repeat("b", 70000)
+		_, err := c.Put(targetKey, 1)
+		require.NoError(t, err)
+		childID, ok := c.nodeMapGet(c.hashKey(targetKey))
+		require.True(t, ok)
+		splitNodeID := c.allocateNode()
+
+		savedLive := c.livePrefixBytes
+		c.livePrefixBytes = maxPrefixArenaBytes
+		assert.PanicsWithValue(t, "arena radix prefix capacity exceeded limit", func() {
+			c.rebuildPrefixArenaWithSplitLocked(childID, splitNodeID, 70000, 70000, 70004, 70004)
+		})
+		c.livePrefixBytes = savedLive
+		c.freeNode(splitNodeID)
+		c.checkInvariants()
+	})
+
+	t.Run("MergeLargePlusLargeToLarge", func(t *testing.T) {
+		runMergeRebuildCase(t, 70000, 70000, true, true)
+	})
+
+	t.Run("MergeLargePlusSmallToLarge", func(t *testing.T) {
+		runMergeRebuildCase(t, 70000, 1000, true, true)
+	})
+
+	t.Run("MergeSmallPlusLargeToLarge", func(t *testing.T) {
+		runMergeRebuildCase(t, 1000, 70000, true, true)
+	})
+
+	t.Run("MergeSmallPlusSmallToLarge", func(t *testing.T) {
+		runMergeRebuildCase(t, 40000, 40000, true, true)
+	})
+
+	t.Run("MergeSmallPlusSmallToSmallDirect", func(t *testing.T) {
+		runMergeRebuildCase(t, 1000, 1000, true, false)
+	})
+}
+
+func TestArenaRadix_HashSlotsCapAndMaskLimit(t *testing.T) {
+	assert.Equal(t, uint64(1)<<maxHashSlotsCapShift, maxHashSlotsCap)
+	assert.Equal(t, maxHashSlotsCap-1, uint64(uint32(maxHashSlotsCap-1)), "maxHashSlotsCap-1 must fit in uint32 without truncation")
+	assert.LessOrEqual(t, uint64(maxHashSlotsEntries)*5, maxHashSlotsCap*4)
+	assert.Greater(t, uint64(maxHashSlotsEntries+1)*5, maxHashSlotsCap*4)
+
+	assert.Equal(t, minHashSlotsCap, hashSlotsCapFor(0))
+	assert.Equal(t, minHashSlotsCap, hashSlotsCapFor(12))
+	assert.Equal(t, 32, hashSlotsCapFor(13))
+	assert.Equal(t, int(maxHashSlotsCap), hashSlotsCapFor(maxHashSlotsEntries))
+
+	assert.PanicsWithValue(t, "arena radix hash slots capacity exceeded limit", func() {
+		_ = hashSlotsCapFor(maxHashSlotsEntries + 1)
+	})
+	assert.PanicsWithValue(t, "arena radix hash slots capacity exceeded limit", func() {
+		_ = hashSlotsCapFor(math.MaxInt)
+	})
+
+	c := NewArenaRadixCache[int](10, WithInvariantChecking(true)).(*arenaRadix[int])
+	_, err := c.Put("k", 1)
+	require.NoError(t, err)
+
+	assert.False(t, c.needsPhysicalCapacityEvictLocked(1))
+	savedLen := c.len
+	c.len = maxHashSlotsEntries
+	assert.True(t, c.needsPhysicalCapacityEvictLocked(1))
+	c.len = savedLen
+
+	savedMask := c.hashMask
+	c.hashMask = savedMask >> 1
+	assert.PanicsWithValue(t, "arenaRadix invariant violation: invalid hashSlots capacity or mask", func() {
+		c.checkNodeMapInvariants()
+	})
+	c.hashMask = savedMask
+	c.checkInvariants()
+}
+
+func TestArenaRadix_CounterSaturation(t *testing.T) {
+	t.Run("EvictedWeightReplacedSaturatesOnPutAndReplace", func(t *testing.T) {
+		c := NewArenaRadixCache[testData](1000, WithInvariantChecking(true), testDataWeigher).(*arenaRadix[testData])
+		_, err := c.Put("k", testData{value: 1, dataSize: 100})
+		require.NoError(t, err)
+
+		c.evictedWeightReplaced = math.MaxUint64 - 20
+		_, err = c.Put("k", testData{value: 2, dataSize: 100})
+		require.NoError(t, err)
+		assert.Equal(t, uint64(math.MaxUint64), c.Stats().EvictedWeightReplaced)
+
+		c.evictedWeightReplaced = math.MaxUint64 - 50
+		require.NoError(t, c.Replace("k", testData{value: 3, dataSize: 100}))
+		assert.Equal(t, uint64(math.MaxUint64), c.Stats().EvictedWeightReplaced)
+	})
+
+	t.Run("EvictedWeightDeletedSaturatesOnClearAllWithoutCallbacks", func(t *testing.T) {
+		c := NewArenaRadixCache[testData](1000, WithInvariantChecking(true), testDataWeigher).(*arenaRadix[testData])
+		_, err := c.Put("a", testData{value: 1, dataSize: 60})
+		require.NoError(t, err)
+		_, err = c.Put("b", testData{value: 2, dataSize: 40})
+		require.NoError(t, err)
+
+		c.evictedWeightDeleted = math.MaxUint64 - 25
+		c.DeletePrefix("")
+		assert.Equal(t, uint64(math.MaxUint64), c.Stats().EvictedWeightDeleted)
+	})
+
+	t.Run("DeletedSinceCompactSaturatesOnClearAll", func(t *testing.T) {
+		c := NewArenaRadixCache[int](100, WithInvariantChecking(true)).(*arenaRadix[int])
+		for _, k := range []string{"a", "b", "c"} {
+			_, err := c.Put(k, 1)
+			require.NoError(t, err)
+		}
+		require.LessOrEqual(t, c.peakEntryLen, minPeakSlackEntries)
+		require.Less(t, len(c.nodes)-1, minChurnCompactDeletes)
+
+		c.deletedSinceCompact = math.MaxInt - 1
+		c.DeletePrefix("")
+
+		// Without saturation, deletedSinceCompact would wrap negative and skip empty-delete churn compaction.
+		assert.Equal(t, uint64(1), c.Stats().CompactionsAutoSlack)
+		assert.Zero(t, c.deletedSinceCompact)
 	})
 }

@@ -15,9 +15,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"regexp"
@@ -472,24 +474,76 @@ func LoadTargets(path string) ([]TargetRule, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read targets file %q: %w", path, err)
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
 	var rules []TargetRule
-	if err := json.Unmarshal(data, &rules); err != nil {
+	if err := dec.Decode(&rules); err != nil {
 		return nil, fmt.Errorf("failed to parse targets JSON %q: %w", path, err)
+	}
+	if tok, err := dec.Token(); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse targets JSON %q: trailing data: %w", path, err)
+		}
+		return nil, fmt.Errorf("failed to parse targets JSON %q: unexpected trailing token %v", path, tok)
 	}
 	if len(rules) == 0 {
 		return nil, errors.New("targets file contains no rules")
 	}
-	for i, r := range rules {
-		if strings.TrimSpace(r.Pattern) == "" {
-			return nil, fmt.Errorf("rule %d has empty pattern", i)
-		}
-		if strings.HasPrefix(r.Pattern, "^") {
-			if _, err := regexp.Compile(r.Pattern); err != nil {
-				return nil, fmt.Errorf("rule %d has invalid regex pattern %q: %w", i, r.Pattern, err)
-			}
-		}
+	if _, err := validateTargetRules(rules); err != nil {
+		return nil, err
 	}
 	return rules, nil
+}
+
+func validateTargetRules(rules []TargetRule) (map[string]*regexp.Regexp, error) {
+	compiledRegex := make(map[string]*regexp.Regexp)
+	for i, r := range rules {
+		if strings.TrimSpace(r.Pattern) == "" {
+			return nil, fmt.Errorf("target rule %d has empty pattern", i)
+		}
+		if strings.HasPrefix(r.Pattern, "^") {
+			if _, ok := compiledRegex[r.Pattern]; !ok {
+				re, err := regexp.Compile(r.Pattern)
+				if err != nil {
+					return nil, fmt.Errorf("target rule %d has invalid regex pattern %q: %w", i, r.Pattern, err)
+				}
+				compiledRegex[r.Pattern] = re
+			}
+		}
+		if err := validateTargetRuleBounds(i, r); err != nil {
+			return nil, err
+		}
+	}
+	return compiledRegex, nil
+}
+
+func validateTargetRuleBounds(index int, rule TargetRule) error {
+	bounds := []struct {
+		name string
+		val  *float64
+	}{
+		{"max_ns_per_op", rule.MaxNsPerOp},
+		{"max_bytes_per_op", rule.MaxBytesPerOp},
+		{"max_allocs_per_op", rule.MaxAllocsPerOp},
+		{"max_heap_bytes_per_entry", rule.MaxHeapBytesPerEnt},
+		{"min_reclaimed_bytes_per_op", rule.MinReclaimedBytesOp},
+	}
+	hasBound := false
+	for _, b := range bounds {
+		if b.val == nil {
+			continue
+		}
+		hasBound = true
+		v := *b.val
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("target rule %d (%q) has invalid %s value %v: must be finite and >= 0", index, rule.Pattern, b.name, v)
+		}
+	}
+	if !hasBound {
+		return fmt.Errorf("target rule %d (%q) must specify at least one metric bound", index, rule.Pattern)
+	}
+	return nil
 }
 
 // CheckTargets evaluates all benchmarks in suite against rules.
@@ -501,15 +555,9 @@ func CheckTargets(suite *Suite, rules []TargetRule, strictUnmatched bool) (*Targ
 		return nil, errors.New("no target rules provided")
 	}
 
-	compiledRegex := make(map[string]*regexp.Regexp)
-	for _, r := range rules {
-		if strings.HasPrefix(r.Pattern, "^") {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				return nil, fmt.Errorf("invalid regex pattern %q: %w", r.Pattern, err)
-			}
-			compiledRegex[r.Pattern] = re
-		}
+	compiledRegex, err := validateTargetRules(rules)
+	if err != nil {
+		return nil, err
 	}
 
 	report := &TargetReport{

@@ -8685,9 +8685,16 @@ func runR17C1MidHoldCascadeDrainCase(t *testing.T, sharded bool, backend Backend
 	var c Cache[int]
 	var armed atomic.Bool
 	var k3Evicted atomic.Int32
+	var replaceK2Err error
+	var releaseOnce sync.Once
 	spawned := make(chan struct{})
 	release := make(chan struct{})
 	workerDone := make(chan struct{})
+	releaseLeaf := func() {
+		releaseOnce.Do(func() {
+			close(release)
+		})
+	}
 
 	c = makeShardedOrUnshardedIntCacheWithBackend(sharded, backend, 8,
 		WithOnEvictEntry(func(k string, _ int, _ EvictionReason) {
@@ -8719,9 +8726,13 @@ func runR17C1MidHoldCascadeDrainCase(t *testing.T, sharded bool, backend Backend
 					}()
 				}
 				<-spawned
-				require.NoError(t, c.Replace("s0/k2", 20))
+				if err := c.Replace("s0/k2", 20); err != nil {
+					replaceK2Err = err
+					releaseLeaf()
+					<-workerDone
+				}
 			case "s0/k2":
-				close(release)
+				releaseLeaf()
 				<-workerDone
 			case "s1/k3":
 				k3Evicted.Add(1)
@@ -8749,6 +8760,7 @@ func runR17C1MidHoldCascadeDrainCase(t *testing.T, sharded bool, backend Backend
 		t.Fatalf("deadlocked in R17 C1 sharded=%v backend=%s grandchild=%v exitedHop=%v childPprof=%v",
 			sharded, backend, grandchild, exitedHop, childPprof)
 	}
+	require.NoError(t, replaceK2Err)
 	assert.Equal(t, int32(1), k3Evicted.Load())
 	assert.Zero(t, p.evictHoldSeq.Load()&1)
 }
@@ -10070,13 +10082,72 @@ func runR22CrossMEvictPeerCase(t *testing.T, backend Backend, migrateCaller bool
 		"cross-M spawned peer Delete must serialize behind Hold 70 OnEvict")
 }
 
+func spawnShardedWarmGoidBatch() {
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {})
+	}
+	wg.Wait()
+}
+
+func warmAndReadGoroutinesCreatedFastRetry() (uint64, bool) {
+	for i := range 2000 {
+		if s, ok := currentGoroutinesCreatedFast(); ok {
+			return s, true
+		}
+		if i%16 == 15 {
+			spawnShardedWarmGoidBatch()
+			time.Sleep(time.Millisecond)
+		} else {
+			runtime.Gosched()
+		}
+	}
+	return 0, false
+}
+
+func readGoroutinesCreatedFastRetry() (uint64, bool) {
+	for i := range 2000 {
+		if s, ok := currentGoroutinesCreatedFast(); ok {
+			return s, true
+		}
+		runtime.Gosched()
+		if i%16 == 15 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return 0, false
+}
+
+func readPairedGoroutinesCreatedFastRetry() (g, s uint64, ok bool) {
+	for i := range 2000 {
+		gBefore := readGoroutinesCreated()
+		snap, snapOK := currentGoroutinesCreatedFast()
+		gAfter := readGoroutinesCreated()
+		if snapOK && gBefore == gAfter {
+			return gBefore, snap, true
+		}
+		runtime.Gosched()
+		if i%16 == 15 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	return 0, 0, false
+}
+
 func TestShardedCache_R22CrossMGoroutineCreationLineageIsolation(t *testing.T) {
-	s0, ok0 := currentGoroutinesCreatedFast()
-	require.True(t, ok0, "currentGoroutinesCreatedFast must discover runtime offsets")
-	spawnR22PeerViaOtherM(func() {})
-	s1, ok1 := currentGoroutinesCreatedFast()
-	require.True(t, ok1)
-	assert.Greater(t, s1, s0, "currentGoroutinesCreatedFast must strictly advance on cross-M goroutine creation")
+	t.Run("FastSnapCrossMAdvance", func(t *testing.T) {
+		if !isLittleEndianHost() || runtime.GOMAXPROCS(0) > len(knownPPtrs) {
+			t.Skip("currentGoroutinesCreatedFast requires little-endian host with GOMAXPROCS <= len(knownPPtrs)")
+		}
+		s0, ok0 := warmAndReadGoroutinesCreatedFastRetry()
+		require.True(t, ok0, "currentGoroutinesCreatedFast must discover runtime offsets")
+		peerDone := make(chan struct{})
+		spawnR22PeerViaOtherM(func() { close(peerDone) })
+		<-peerDone
+		s1, ok1 := readGoroutinesCreatedFastRetry()
+		require.True(t, ok1)
+		assert.Greater(t, s1, s0, "currentGoroutinesCreatedFast must strictly advance on cross-M goroutine creation")
+	})
 
 	for _, backend := range []Backend{BackendMap, BackendRadix, BackendArenaRadix} {
 		bName := backend.String()
@@ -10186,6 +10257,7 @@ func runR23NewPBatchEvictCase(t *testing.T, targetPID int, backend Backend) {
 	_, err = c.Put("s1/peer", 999)
 	require.NoError(t, err)
 
+	var workerErr error
 	runR23OnTargetP(t, targetPID, func() {
 		// Trigger a batch refill on targetPID while active and latch from another P.
 		ch := make(chan struct{})
@@ -10199,7 +10271,10 @@ func runR23NewPBatchEvictCase(t *testing.T, targetPID int, backend Backend) {
 		<-latchDone
 
 		for i := 1; i <= 69; i++ {
-			require.NoError(t, c.Replace("s0/fg", i))
+			if err := c.Replace("s0/fg", i); err != nil {
+				workerErr = err
+				return
+			}
 		}
 		spawnR23PeerFromHelper(func() {
 			defer close(peerDone)
@@ -10221,6 +10296,7 @@ func runR23NewPBatchEvictCase(t *testing.T, targetPID int, backend Backend) {
 		})
 	})
 
+	require.NoError(t, workerErr)
 	<-peerDone
 	require.Eventually(t, peerEvicted.Load, 2*time.Second, time.Millisecond,
 		"peer spawned from new-P goidcache batch must not have its OnEvict callback dropped")
@@ -10264,13 +10340,19 @@ func runR23NewPBatchPressureCase(t *testing.T, targetPID int, backend Backend) {
 		require.NoError(t, err)
 	}
 
+	var workerErr error
 	runR23OnTargetP(t, targetPID, func() {
-		_, err := c.Put("s0/seed", 1)
-		require.NoError(t, err)
+		if _, err := c.Put("s0/seed", 1); err != nil {
+			workerErr = err
+			return
+		}
 		for range 260 {
 			_, _ = c.Delete("s0/absent")
 		}
-		require.NoError(t, c.Replace("s0/seed", 2))
+		if err := c.Replace("s0/seed", 2); err != nil {
+			workerErr = err
+			return
+		}
 		spawnR23PeerFromHelper(func() {
 			defer close(peerDone)
 			<-inHook
@@ -10284,6 +10366,7 @@ func runR23NewPBatchPressureCase(t *testing.T, targetPID int, backend Backend) {
 		_, _ = c.Delete("s0/absent")
 	})
 
+	require.NoError(t, workerErr)
 	<-peerDone
 	assert.GreaterOrEqual(t, pressureEval.Load(), int64(2),
 		"peer spawned from new-P goidcache batch must evaluate PressureFunc rather than receiving 0.0 fallback")
@@ -10301,15 +10384,41 @@ func TestShardedCache_R23ActivePGoidBatchLineageIsolation(t *testing.T) {
 		defer runtime.GOMAXPROCS(origProcs)
 	}
 
-	runR23OnTargetP(t, targetPID, func() {
-		g0 := readGoroutinesCreated()
-		s0, ok0 := currentGoroutinesCreatedFast()
+	t.Run("FastSnapTargetPBatchAdvance", func(t *testing.T) {
+		if !isLittleEndianHost() || runtime.GOMAXPROCS(0) > len(knownPPtrs) {
+			t.Skip("currentGoroutinesCreatedFast requires little-endian host with GOMAXPROCS <= len(knownPPtrs)")
+		}
+		_, warmed := warmAndReadGoroutinesCreatedFastRetry()
+		require.True(t, warmed, "currentGoroutinesCreatedFast must discover runtime offsets")
+		var (
+			g0, s0, g1, s1 uint64
+			ok0, ok1       bool
+			ranOnTarget    bool
+		)
+		for range 16 {
+			ok0, ok1, ranOnTarget = false, false, false
+			runR23OnTargetP(t, targetPID, func() {
+				g0, s0, ok0 = readPairedGoroutinesCreatedFastRetry()
+				if !ok0 {
+					return
+				}
+				pid := runtimeProcPin()
+				runtimeProcUnpin()
+				if pid != targetPID {
+					return
+				}
+				ranOnTarget = true
+				ch := make(chan struct{})
+				go func() { close(ch) }()
+				<-ch
+				g1, s1, ok1 = readPairedGoroutinesCreatedFastRetry()
+			})
+			if ranOnTarget {
+				break
+			}
+		}
 		require.True(t, ok0)
-		ch := make(chan struct{})
-		go func() { close(ch) }()
-		<-ch
-		g1 := readGoroutinesCreated()
-		s1, ok1 := currentGoroutinesCreatedFast()
+		require.True(t, ranOnTarget)
 		require.True(t, ok1)
 		assert.Greater(t, s1, s0, "currentGoroutinesCreatedFast must advance within a per-P goidcache batch on targetPID")
 		assert.Equal(t, g1-g0, s1-s0, "currentGoroutinesCreatedFast delta must match readGoroutinesCreated delta")
@@ -10322,6 +10431,325 @@ func TestShardedCache_R23ActivePGoidBatchLineageIsolation(t *testing.T) {
 		})
 		t.Run("NewPPressurePeer/"+bName, func(t *testing.T) {
 			runR23NewPBatchPressureCase(t, targetPID, backend)
+		})
+	}
+}
+
+func TestShardedCache_DeletedSinceCompactSaturation(t *testing.T) {
+	const shardDeletes = math.MaxInt/2 + 100
+	for _, backend := range []Backend{BackendMap, BackendRadix, BackendArenaRadix} {
+		t.Run(backend.String(), func(t *testing.T) {
+			sc := NewShardedCache[int](64, 4, nil, WithBackend(backend), WithInvariantChecking(true)).(*shardedCache[int])
+			for _, s := range sc.shards {
+				s.pressureStatePtr().deletedSinceCompact = shardDeletes
+			}
+
+			var st Stats
+			require.NotPanics(t, func() { st = sc.Stats() })
+			assert.Equal(t, math.MaxInt, st.DeletedSinceCompact)
+			require.NotPanics(t, func() { sc.checkInvariants() })
+		})
+	}
+}
+
+func TestShardedCache_PeakEntryLenSaturation(t *testing.T) {
+	const shardPeak = math.MaxInt/2 + 100
+	for _, backend := range []Backend{BackendMap, BackendRadix, BackendArenaRadix} {
+		t.Run(backend.String(), func(t *testing.T) {
+			sc := NewShardedCache[int](64, 4, nil, WithBackend(backend), WithInvariantChecking(true)).(*shardedCache[int])
+
+			// Two shards summing past math.MaxInt must saturate instead of wrapping negative and panicking invariants.
+			sc.shards[0].pressureStatePtr().peakEntryLen = shardPeak
+			sc.shards[1].pressureStatePtr().peakEntryLen = shardPeak
+			var st Stats
+			require.NotPanics(t, func() { st = sc.Stats() })
+			assert.Equal(t, math.MaxInt, st.PeakEntryLen)
+			require.NotPanics(t, func() { sc.checkInvariants() })
+
+			// All four shards summing past math.MaxInt must remain saturated at math.MaxInt.
+			sc.shards[2].pressureStatePtr().peakEntryLen = shardPeak
+			sc.shards[3].pressureStatePtr().peakEntryLen = shardPeak
+			require.NotPanics(t, func() { st = sc.Stats() })
+			assert.Equal(t, math.MaxInt, st.PeakEntryLen)
+			require.NotPanics(t, func() { sc.checkInvariants() })
+		})
+	}
+}
+
+const hugeOverflowWeight uint64 = math.MaxUint64/2 + 100
+
+func assertCapacityEvictedWeightSaturates(t *testing.T, newCache func(opts ...Option) Cache[uint64]) {
+	t.Helper()
+	c := newCache(
+		WithInvariantChecking(true),
+		WithWeigher(func(_ string, v uint64) uint64 { return v }),
+		WithPressureFunc(func() float64 { return 0.0 }),
+	)
+	_, err := c.Put("k1", hugeOverflowWeight)
+	require.NoError(t, err)
+	ev1, err := c.Put("k2", hugeOverflowWeight)
+	require.NoError(t, err)
+	require.Len(t, ev1, 1)
+	require.Equal(t, hugeOverflowWeight, c.Stats().EvictedWeightCapacity)
+
+	ev2, err := c.Put("k3", hugeOverflowWeight)
+	require.NoError(t, err)
+	require.Len(t, ev2, 1)
+	st := c.Stats()
+	assert.Equal(t, uint64(2), st.EvictionsCapacity)
+	assert.Equal(t, uint64(math.MaxUint64), st.EvictedWeightCapacity)
+}
+
+func assertReplaceEvictedWeightSaturates(t *testing.T, newCache func(opts ...Option) Cache[uint64]) {
+	t.Helper()
+	c := newCache(
+		WithInvariantChecking(true),
+		WithWeigher(func(_ string, v uint64) uint64 { return v }),
+		WithPressureFunc(func() float64 { return 0.0 }),
+	)
+	_, err := c.Put("k1", hugeOverflowWeight)
+	require.NoError(t, err)
+	require.NoError(t, c.Replace("k1", hugeOverflowWeight))
+	require.Equal(t, hugeOverflowWeight, c.Stats().EvictedWeightReplaced)
+
+	require.NoError(t, c.Replace("k1", hugeOverflowWeight))
+	st := c.Stats()
+	assert.Equal(t, uint64(2), st.EvictionsReplaced)
+	assert.Equal(t, uint64(math.MaxUint64), st.EvictedWeightReplaced)
+
+	_, err = c.Put("k1", hugeOverflowWeight)
+	require.NoError(t, err)
+	st = c.Stats()
+	assert.Equal(t, uint64(3), st.EvictionsReplaced)
+	assert.Equal(t, uint64(math.MaxUint64), st.EvictedWeightReplaced)
+}
+
+func assertDeleteEvictedWeightSaturates(t *testing.T, newCache func(opts ...Option) Cache[uint64]) {
+	t.Helper()
+	c := newCache(
+		WithInvariantChecking(true),
+		WithWeigher(func(_ string, v uint64) uint64 { return v }),
+		WithPressureFunc(func() float64 { return 0.0 }),
+	)
+	_, err := c.Put("k1", hugeOverflowWeight)
+	require.NoError(t, err)
+	_, ok := c.Delete("k1")
+	require.True(t, ok)
+	require.Equal(t, hugeOverflowWeight, c.Stats().EvictedWeightDeleted)
+
+	_, err = c.Put("k2", hugeOverflowWeight)
+	require.NoError(t, err)
+	_, ok = c.Delete("k2")
+	require.True(t, ok)
+	st := c.Stats()
+	assert.Equal(t, uint64(2), st.EvictionsDeleted)
+	assert.Equal(t, uint64(math.MaxUint64), st.EvictedWeightDeleted)
+}
+
+func assertDeletePrefixClearEvictedWeightSaturates(t *testing.T, newCache func(opts ...Option) Cache[uint64], withCallback bool) {
+	t.Helper()
+	opts := []Option{
+		WithInvariantChecking(true),
+		WithWeigher(func(_ string, v uint64) uint64 { return v }),
+		WithPressureFunc(func() float64 { return 0.0 }),
+	}
+	evictedCallbacks := 0
+	if withCallback {
+		opts = append(opts, WithOnEvictValue(func(_ uint64, reason EvictionReason) {
+			if reason == EvictionReasonDeleted {
+				evictedCallbacks++
+			}
+		}))
+	}
+	c := newCache(opts...)
+	_, err := c.Put("k1", hugeOverflowWeight)
+	require.NoError(t, err)
+	c.DeletePrefix("")
+	require.Equal(t, hugeOverflowWeight, c.Stats().EvictedWeightDeleted)
+
+	_, err = c.Put("k2", hugeOverflowWeight)
+	require.NoError(t, err)
+	c.DeletePrefix("")
+	st := c.Stats()
+	assert.Equal(t, uint64(2), st.EvictionsDeleted)
+	assert.Equal(t, uint64(math.MaxUint64), st.EvictedWeightDeleted)
+	if withCallback {
+		assert.Equal(t, 2, evictedCallbacks)
+	}
+}
+
+func assertPressureShedEvictedWeightSaturates(t *testing.T, newCache func(opts ...Option) Cache[uint64]) {
+	t.Helper()
+	var pressureBits atomic.Uint64
+	pressureBits.Store(math.Float64bits(0.0))
+
+	c := newCache(
+		WithInvariantChecking(true),
+		WithWeigher(func(_ string, v uint64) uint64 { return v }),
+		WithPressureFunc(func() float64 { return math.Float64frombits(pressureBits.Load()) }),
+		WithEvictionThreshold(0.90),
+		WithEvictionRetentionRatio(0.0),
+	)
+	pa, ok := c.(PressureAwareCache[uint64])
+	require.True(t, ok)
+
+	_, err := c.Put("k1", hugeOverflowWeight)
+	require.NoError(t, err)
+	pressureBits.Store(math.Float64bits(1.0))
+	ev1 := pa.EvaluateMemoryPressure()
+	require.Len(t, ev1, 1)
+	require.Equal(t, hugeOverflowWeight, c.Stats().EvictedWeightPressure)
+
+	pressureBits.Store(math.Float64bits(0.0))
+	_, err = c.Put("k2", hugeOverflowWeight)
+	require.NoError(t, err)
+	pressureBits.Store(math.Float64bits(1.0))
+	ev2 := pa.EvaluateMemoryPressure()
+	require.Len(t, ev2, 1)
+	st := c.Stats()
+	assert.Equal(t, uint64(2), st.EvictionsPressure)
+	assert.Equal(t, uint64(math.MaxUint64), st.EvictedWeightPressure)
+}
+
+func TestEvictedWeightSaturationAcrossBackends(t *testing.T) {
+	backends := []struct {
+		name     string
+		newCache func(opts ...Option) Cache[uint64]
+	}{
+		{
+			name: "MapCache",
+			newCache: func(opts ...Option) Cache[uint64] {
+				return NewMapCache[uint64](math.MaxUint64, opts...)
+			},
+		},
+		{
+			name: "RadixCache",
+			newCache: func(opts ...Option) Cache[uint64] {
+				return NewRadixCache[uint64](math.MaxUint64, opts...)
+			},
+		},
+		{
+			name: "ArenaRadixCache",
+			newCache: func(opts ...Option) Cache[uint64] {
+				return NewArenaRadixCache[uint64](math.MaxUint64, opts...)
+			},
+		},
+		{
+			name: "ShardedCache/MapCache",
+			newCache: func(opts ...Option) Cache[uint64] {
+				return NewShardedCache[uint64](math.MaxUint64, 1, nil, append([]Option{WithBackend(BackendMap)}, opts...)...)
+			},
+		},
+		{
+			name: "ShardedCache/RadixCache",
+			newCache: func(opts ...Option) Cache[uint64] {
+				return NewShardedCache[uint64](math.MaxUint64, 1, nil, append([]Option{WithBackend(BackendRadix)}, opts...)...)
+			},
+		},
+		{
+			name: "ShardedCache/ArenaRadixCache",
+			newCache: func(opts ...Option) Cache[uint64] {
+				return NewShardedCache[uint64](math.MaxUint64, 1, nil, append([]Option{WithBackend(BackendArenaRadix)}, opts...)...)
+			},
+		},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			t.Run("Capacity", func(t *testing.T) {
+				assertCapacityEvictedWeightSaturates(t, b.newCache)
+			})
+			t.Run("Replace", func(t *testing.T) {
+				assertReplaceEvictedWeightSaturates(t, b.newCache)
+			})
+			t.Run("Delete", func(t *testing.T) {
+				assertDeleteEvictedWeightSaturates(t, b.newCache)
+			})
+			t.Run("DeletePrefixClear", func(t *testing.T) {
+				assertDeletePrefixClearEvictedWeightSaturates(t, b.newCache, false)
+			})
+			t.Run("DeletePrefixClearWithCallback", func(t *testing.T) {
+				assertDeletePrefixClearEvictedWeightSaturates(t, b.newCache, true)
+			})
+			t.Run("PressureShed", func(t *testing.T) {
+				assertPressureShedEvictedWeightSaturates(t, b.newCache)
+			})
+		})
+	}
+}
+
+func assertShardedCrossShardEvictedWeightSaturates(t *testing.T, backend Backend) {
+	t.Helper()
+	const w3 uint64 = math.MaxUint64 / 3
+	var pressureBits atomic.Uint64
+	pressureBits.Store(math.Float64bits(0.0))
+
+	sc := NewShardedCache[uint64](
+		math.MaxUint64,
+		3,
+		explicitTagShardFunc,
+		WithBackend(backend),
+		WithInvariantChecking(true),
+		WithWeigher(func(_ string, v uint64) uint64 { return v }),
+		WithPressureFunc(func() float64 { return math.Float64frombits(pressureBits.Load()) }),
+		WithEvictionThreshold(0.90),
+		WithEvictionRetentionRatio(0.0),
+	).(*shardedCache[uint64])
+
+	// Capacity: 2 evictions of w3 on shard 0 and 2 on shard 1 (each shard stays at 2*w3 < MaxUint64, sum overflows).
+	for _, prefix := range []string{"s0/", "s1/"} {
+		for _, suffix := range []string{"a", "b", "c"} {
+			_, err := sc.Put(prefix+suffix, w3)
+			require.NoError(t, err)
+		}
+	}
+	require.Equal(t, 2*w3, sc.shards[0].Stats().EvictedWeightCapacity)
+	require.Equal(t, 2*w3, sc.shards[1].Stats().EvictedWeightCapacity)
+	assert.Equal(t, uint64(math.MaxUint64), sc.Stats().EvictedWeightCapacity)
+
+	// Replaced: 2 replaces of w3 on shard 0 and 2 on shard 1.
+	for _, key := range []string{"s0/c", "s1/c"} {
+		require.NoError(t, sc.Replace(key, w3))
+		require.NoError(t, sc.Replace(key, w3))
+	}
+	require.Equal(t, 2*w3, sc.shards[0].Stats().EvictedWeightReplaced)
+	require.Equal(t, 2*w3, sc.shards[1].Stats().EvictedWeightReplaced)
+	assert.Equal(t, uint64(math.MaxUint64), sc.Stats().EvictedWeightReplaced)
+
+	// Deleted: Delete + DeletePrefix("") removes 2*w3 from shard 0 and 2*w3 from shard 1.
+	_, ok := sc.Delete("s0/c")
+	require.True(t, ok)
+	_, ok = sc.Delete("s1/c")
+	require.True(t, ok)
+	_, err := sc.Put("s0/d", w3)
+	require.NoError(t, err)
+	_, err = sc.Put("s1/d", w3)
+	require.NoError(t, err)
+	sc.DeletePrefix("")
+	require.Equal(t, 2*w3, sc.shards[0].Stats().EvictedWeightDeleted)
+	require.Equal(t, 2*w3, sc.shards[1].Stats().EvictedWeightDeleted)
+	assert.Equal(t, uint64(math.MaxUint64), sc.Stats().EvictedWeightDeleted)
+
+	// Pressure: 2 Tier 2 sheds of w3 on shard 0 and 2 on shard 1.
+	for range 2 {
+		pressureBits.Store(math.Float64bits(0.0))
+		_, err = sc.Put("s0/p", w3)
+		require.NoError(t, err)
+		_, err = sc.Put("s1/p", w3)
+		require.NoError(t, err)
+		pressureBits.Store(math.Float64bits(1.0))
+		evicted := sc.EvaluateMemoryPressure()
+		require.Len(t, evicted, 2)
+	}
+	require.Equal(t, 2*w3, sc.shards[0].Stats().EvictedWeightPressure)
+	require.Equal(t, 2*w3, sc.shards[1].Stats().EvictedWeightPressure)
+	assert.Equal(t, uint64(math.MaxUint64), sc.Stats().EvictedWeightPressure)
+}
+
+func TestShardedCache_EvictedWeightCrossShardSaturation(t *testing.T) {
+	for _, backend := range []Backend{BackendMap, BackendRadix, BackendArenaRadix} {
+		t.Run(backend.String(), func(t *testing.T) {
+			assertShardedCrossShardEvictedWeightSaturates(t, backend)
 		})
 	}
 }

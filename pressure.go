@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"reflect"
 	"runtime"
 	"runtime/metrics"
 	"runtime/pprof"
@@ -32,18 +33,11 @@ import (
 	"weak"
 )
 
-type pprofStackRecord struct {
-	Stack []uintptr
-}
-
 //go:linkname runtimeGetProfLabel runtime/pprof.runtime_getProfLabel
 func runtimeGetProfLabel() unsafe.Pointer
 
 //go:linkname runtimeSetProfLabel runtime/pprof.runtime_setProfLabel
 func runtimeSetProfLabel(labels unsafe.Pointer)
-
-//go:linkname pprofGoroutineProfileWithLabels runtime.pprof_goroutineProfileWithLabels
-func pprofGoroutineProfileWithLabels(p []pprofStackRecord, labels []unsafe.Pointer) (n int, ok bool)
 
 //go:linkname runtimeGetm runtime.getm
 func runtimeGetm() *[256]uint32
@@ -59,33 +53,77 @@ var runtimeSched [256]uint32
 
 var (
 	mPWordIdx              = -1
-	mAllpSnapWordIdx       = -1
+	mCurgWordIdx           = -1
+	gGoidByteOff           = -1
+	gParentGoidByteOff     = -1
 	pGoidcacheIdx          = -1
-	schedMidleWordIdx      = -1
 	schedPidleWordIdx      = -1
 	schedProcresizeWordIdx = -1
+	schedGoidgenPtr        *uint64
+	schedProcresizePtr     *uint64
 	knownPPtrs             [256]atomic.Pointer[[256]uint32]
 	knownPCount            atomic.Int32
 	maxKnownPID            atomic.Int32
 	activePPtrs            [256]atomic.Pointer[[256]uint32]
 	activePCount           atomic.Int32
 	activePMask            [4]atomic.Uint64
+	activePReadyMask       [4]atomic.Uint64
 	lastActiveGoidgen      atomic.Uint64
-	cachedProcs            atomic.Int32
-	cachedResizeTime       atomic.Uint64
+	cachedProcsResize      atomic.Pointer[procsResizeSnap]
 )
 
-type goidFastSnap struct {
-	goidgen    uint64
-	resizeTime uint64
-	curPGoid   uint64
-	curPTicks  uint64
-	headPGoid  uint64
-	headTicks  uint64
-	goidSum    uint64
-	pidleAddr  uintptr
-	pid        int32
+type procsResizeSnap struct {
 	procs      int32
+	resizeTime uint64
+}
+
+type goidWatchEntry struct {
+	ptr  *uint64
+	goid uint64
+}
+
+type goidUnalignedWatchEntry struct {
+	goid uint64
+	idx  uint8
+}
+
+type goidFastSnap struct {
+	goidgen      uint64
+	resizeTime   uint64
+	goidSum      uint64
+	watched      []goidWatchEntry
+	unaligned    *[]goidUnalignedWatchEntry // nil on 64-bit; 32-bit fallback when p.goidcache is only 4-byte aligned
+	activeCount  int32
+	watchedCount uint16
+	watchedValid bool
+	quiescent    bool
+}
+
+func (s *goidFastSnap) clear() {
+	s.goidgen = 0
+	s.resizeTime = 0
+	s.goidSum = 0
+	s.watched = s.watched[:0]
+	if s.unaligned != nil {
+		*s.unaligned = (*s.unaligned)[:0]
+	}
+	s.activeCount = 0
+	s.watchedCount = 0
+	s.watchedValid = false
+	s.quiescent = false
+}
+
+func (s *goidFastSnap) matchesQuiescent(prev *goidFastSnap) bool {
+	return s.quiescent && prev.quiescent &&
+		s.resizeTime == prev.resizeTime &&
+		s.activeCount == prev.activeCount &&
+		s.goidgen == prev.goidgen &&
+		s.goidSum == prev.goidSum
+}
+
+func isLittleEndianHost() bool {
+	var x uint16 = 1
+	return *(*byte)(unsafe.Pointer(&x)) == 1
 }
 
 func loadWord64(words *[256]uint32, idx int) uint64 {
@@ -109,9 +147,231 @@ func loadPtrUintptr(words *[256]uint32, idx int) uintptr {
 	return uintptr(atomic.LoadUint32(&words[idx]))
 }
 
+func loadPtrWord(words *[256]uint32, idx, ptrWords int) uint64 {
+	if ptrWords == 2 {
+		return loadWord64(words, idx)
+	}
+	return uint64(atomic.LoadUint32(&words[idx]))
+}
+
 func loadWordPtr(words *[256]uint32, idx int) *[256]uint32 {
 	ptr := atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&words[idx])))
 	return (*[256]uint32)(ptr)
+}
+
+func loadUint64AtOffset(base unsafe.Pointer, off int) uint64 {
+	p := unsafe.Add(base, off)
+	if uintptr(p)&7 == 0 {
+		return atomic.LoadUint64((*uint64)(p))
+	}
+	loPtr := (*uint32)(p)
+	hiPtr := (*uint32)(unsafe.Add(p, 4))
+	for {
+		hi1 := atomic.LoadUint32(hiPtr)
+		lo := atomic.LoadUint32(loPtr)
+		hi2 := atomic.LoadUint32(hiPtr)
+		if hi1 == hi2 {
+			return uint64(lo) | (uint64(hi1) << 32)
+		}
+	}
+}
+
+func isCurgGapZero(mp *[256]uint32, start, end int) bool {
+	for w := start; w < end; w++ {
+		if atomic.LoadUint32(&mp[w]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidCurgPointer(gp unsafe.Pointer, mpAddr uintptr, ptrSize int) bool {
+	lo := atomic.LoadUintptr((*uintptr)(gp))
+	hi := atomic.LoadUintptr((*uintptr)(unsafe.Add(gp, ptrSize)))
+	if lo == 0 || hi <= lo || hi-lo < 2048 || hi-lo > (1<<30) {
+		return false
+	}
+	if atomic.LoadUintptr((*uintptr)(unsafe.Add(gp, 3*ptrSize))) != ^uintptr(0) {
+		return false
+	}
+	return atomic.LoadUintptr((*uintptr)(unsafe.Add(gp, 6*ptrSize))) == mpAddr
+}
+
+func loadCurgPointer(mp *[256]uint32, curgIdx int) unsafe.Pointer {
+	if mp == nil || curgIdx < 0 || curgIdx >= len(mp) {
+		return nil
+	}
+	return atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&mp[curgIdx])))
+}
+
+func discoverCurgWordIdx(mPIdx int) int {
+	if mPIdx < 0 {
+		return -1
+	}
+	runtimeProcPin()
+	defer runtimeProcUnpin()
+	mp := runtimeGetm()
+	if mp == nil {
+		return -1
+	}
+	ptrSize := int(unsafe.Sizeof(uintptr(0)))
+	ptrWords := ptrSize / 4
+	mpAddr := uintptr(unsafe.Pointer(mp))
+	matched := -1
+	matches := 0
+	for k := 2; k <= 5; k++ {
+		cand := mPIdx - k*ptrWords
+		if cand < 0 || cand+ptrWords > mPIdx || !isCurgGapZero(mp, cand+ptrWords, mPIdx) {
+			continue
+		}
+		gAddr := loadPtrUintptr(mp, cand)
+		if gAddr <= 4096 || gAddr%unsafe.Alignof(uintptr(0)) != 0 {
+			continue
+		}
+		gp := loadCurgPointer(mp, cand)
+		if gp != nil && isValidCurgPointer(gp, mpAddr, ptrSize) {
+			matched = cand
+			matches++
+		}
+	}
+	if matches != 1 {
+		return -1
+	}
+	return matched
+}
+
+type goidOffsetPair struct {
+	goidOff   int
+	parentOff int
+}
+
+func currentStackGoidAndParent() (uint64, uint64) {
+	stack, bufPtr := captureCurrentGoroutineStack()
+	gid, parentGID := parseStackGoroutineAndParentID(stack)
+	releaseCurrentGoroutineStack(bufPtr)
+	return gid, parentGID
+}
+
+func scanCurgGoidCandidates(curgIdx int, wantGID, wantParent uint64) []goidOffsetPair {
+	if curgIdx < 0 || wantGID <= 1 || wantParent <= 1 || wantGID == wantParent {
+		return nil
+	}
+	ptrSize := int(unsafe.Sizeof(uintptr(0)))
+	step := int(unsafe.Alignof(uint64(0)))
+	goidMin := 12 * ptrSize
+	goidMax := 22*ptrSize + 16
+	parentMaxDelta := 160
+	if ptrSize == 4 {
+		parentMaxDelta = 120
+	}
+	runtimeProcPin()
+	defer runtimeProcUnpin()
+	gp := loadCurgPointer(runtimeGetm(), curgIdx)
+	if gp == nil {
+		return nil
+	}
+	var cands []goidOffsetPair
+	for gOff := goidMin; gOff <= goidMax; gOff += step {
+		if loadUint64AtOffset(gp, gOff) != wantGID {
+			continue
+		}
+		for pOff := gOff + 8; pOff <= gOff+parentMaxDelta; pOff += step {
+			if loadUint64AtOffset(gp, pOff) == wantParent {
+				cands = append(cands, goidOffsetPair{goidOff: gOff, parentOff: pOff})
+			}
+		}
+	}
+	return cands
+}
+
+func filterCurgGoidCandidates(curgIdx int, cands []goidOffsetPair, wantGID, wantParent uint64) []goidOffsetPair {
+	if len(cands) == 0 || curgIdx < 0 || wantGID <= 1 || wantParent <= 1 || wantGID == wantParent {
+		return nil
+	}
+	runtimeProcPin()
+	defer runtimeProcUnpin()
+	gp := loadCurgPointer(runtimeGetm(), curgIdx)
+	if gp == nil {
+		return nil
+	}
+	kept := cands[:0]
+	for _, c := range cands {
+		if loadUint64AtOffset(gp, c.goidOff) == wantGID && loadUint64AtOffset(gp, c.parentOff) == wantParent {
+			kept = append(kept, c)
+		}
+	}
+	return kept
+}
+
+func discoverGoidOffsets(curgIdx int) (int, int) {
+	if curgIdx < 0 {
+		return -1, -1
+	}
+	resG, resP := -1, -1
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		doneB := make(chan struct{})
+		go func() {
+			defer close(doneB)
+			gidB, parB := currentStackGoidAndParent()
+			cands := scanCurgGoidCandidates(curgIdx, gidB, parB)
+			if len(cands) == 0 {
+				return
+			}
+			doneC := make(chan struct{})
+			go func() {
+				defer close(doneC)
+				gidC, parC := currentStackGoidAndParent()
+				cands = filterCurgGoidCandidates(curgIdx, cands, gidC, parC)
+				if len(cands) == 0 {
+					return
+				}
+				doneD := make(chan struct{})
+				go func() {
+					defer close(doneD)
+					gidD, parD := currentStackGoidAndParent()
+					cands = filterCurgGoidCandidates(curgIdx, cands, gidD, parD)
+				}()
+				<-doneD
+			}()
+			<-doneC
+			if len(cands) == 1 {
+				resG, resP = cands[0].goidOff, cands[0].parentOff
+			}
+		}()
+		<-doneB
+	}()
+	<-doneA
+	return resG, resP
+}
+
+func currentGoidAndParentFast() (gid, parentGID uint64, ok bool) {
+	curgIdx := mCurgWordIdx
+	gOff := gGoidByteOff
+	pOff := gParentGoidByteOff
+	if curgIdx < 0 || gOff < 0 || pOff < 0 {
+		return 0, 0, false
+	}
+	runtimeProcPin()
+	gp := loadCurgPointer(runtimeGetm(), curgIdx)
+	if gp == nil {
+		runtimeProcUnpin()
+		return 0, 0, false
+	}
+	gid = loadUint64AtOffset(gp, gOff)
+	parentGID = loadUint64AtOffset(gp, pOff)
+	runtimeProcUnpin()
+	return gid, parentGID, gid != 0
+}
+
+//go:noinline
+func hasDeepLogicalOuterStack() bool {
+	// runtime.Callers (tracebackPCs -> newInlineUnwinder) expands inlined
+	// logical frames and skips elided wrappers matching runtime.Stack, while
+	// keeping pcs stack-allocated (0 allocs/op) across all architectures.
+	var pcs [36]uintptr
+	return runtime.Callers(2, pcs[:]) >= len(pcs)
 }
 
 func discoverMLocksWordIdx(mp *[256]uint32) int {
@@ -155,25 +415,25 @@ func isValidMPWordCandidate(mp *[256]uint32, pid, candIdx, ptrWords int) bool {
 		atomic.LoadUint32(&pWords[1]) == 1
 }
 
-func discoverMPWordIdx() (int, int) {
+func discoverMPWordIdx() int {
 	pid := runtimeProcPin()
 	defer runtimeProcUnpin()
 	mp := runtimeGetm()
 	if mp == nil {
-		return -1, -1
+		return -1
 	}
 	locksIdx := discoverMLocksWordIdx(mp)
 	if locksIdx < 0 {
-		return -1, -1
+		return -1
 	}
 	ptrWords := int(unsafe.Sizeof(uintptr(0)) / 4)
 	for _, delta := range [2]int{5*ptrWords + 4, 5*ptrWords + 5} {
 		cand := locksIdx - delta
 		if isValidMPWordCandidate(mp, pid, cand, ptrWords) {
-			return cand, locksIdx + 6 + ptrWords
+			return cand
 		}
 	}
-	return -1, -1
+	return -1
 }
 
 func isValidPGoidcacheCandidate(snaps *[4][128]uint32, idx int, maxEnd uint64) bool {
@@ -234,22 +494,145 @@ func discoverPGoidcacheWordIdx(mPIdx int) int {
 	return -1
 }
 
-func discoverSchedWordOffsets() (int, int, int) {
-	ptrWords := int(unsafe.Sizeof(uintptr(0)) / 4)
-	schedWords := &runtimeSched
-	for i := 0; i+8 < len(runtimeSched); i++ {
-		if atomic.LoadUint32(&runtimeSched[i]) == 10000 {
-			pidleIdx := i + 6
-			midleIdx := i - 4 - 3*ptrWords
-			procresizeIdx := -1
-			cand := pidleIdx + 26*ptrWords + 4 - (2 - ptrWords)
-			if cand+3 < len(runtimeSched) && loadWord64(schedWords, cand) > 0 {
-				procresizeIdx = cand
-			}
-			return pidleIdx, midleIdx, procresizeIdx
+func validateSchedMaxMCount(schedWords *[256]uint32, i int) bool {
+	const defaultMaxMCount = 10000
+	if atomic.LoadUint32(&schedWords[i]) != defaultMaxMCount {
+		return false
+	}
+	nmidle := int32(atomic.LoadUint32(&schedWords[i-4]))
+	nmidlelocked := int32(atomic.LoadUint32(&schedWords[i-3]))
+	nmsys := int32(atomic.LoadUint32(&schedWords[i+1]))
+	nmfreed := int64(loadWord64(schedWords, i+2))
+	ngsys := int32(atomic.LoadUint32(&schedWords[i+4]))
+	// Read mnext after nmidle/nmidlelocked/nmsys/nmfreed since mnext is monotonically non-decreasing.
+	mnext := int64(loadWord64(schedWords, i-2))
+	if mnext <= 0 || mnext > defaultMaxMCount {
+		return false
+	}
+	return nmidle >= 0 && int64(nmidle) <= mnext &&
+		int64(nmidlelocked) >= -mnext && int64(nmidlelocked) <= mnext &&
+		nmsys >= 0 && int64(nmsys) <= mnext &&
+		nmfreed >= 0 && nmfreed <= mnext &&
+		ngsys >= 0
+}
+
+func validateSchedPidle(schedWords *[256]uint32, pidleIdx, ptrWords, procs int) bool {
+	if pidleIdx < 0 || pidleIdx%ptrWords != 0 || pidleIdx+ptrWords+2 >= len(schedWords) {
+		return false
+	}
+	npidle := int32(atomic.LoadUint32(&schedWords[pidleIdx+ptrWords]))
+	nmspinning := int32(atomic.LoadUint32(&schedWords[pidleIdx+ptrWords+1]))
+	needspinning := atomic.LoadUint32(&schedWords[pidleIdx+ptrWords+2])
+	if npidle < 0 || nmspinning < 0 || needspinning > 1 {
+		return false
+	}
+	if procs > 0 && (int(npidle) > procs || int(nmspinning) > procs) {
+		return false
+	}
+	pAddr := loadPtrWord(schedWords, pidleIdx, ptrWords)
+	if npidle == 0 {
+		return pAddr == 0
+	}
+	return pAddr > 4096 && pAddr%uint64(ptrWords*4) == 0
+}
+
+func isValidSchedLockExtra(lockExtra int) bool {
+	return lockExtra == 0 || lockExtra == 2
+}
+
+func isValidListHeadManual(schedWords *[256]uint32, idx, ptrWords int) bool {
+	initWord := atomic.LoadUint32(&schedWords[idx+ptrWords])
+	initHiZero := ptrWords == 1 || atomic.LoadUint32(&schedWords[idx+ptrWords+1]) == 0
+	nodeOff := loadPtrWord(schedWords, idx+2*ptrWords, ptrWords)
+	return initWord == 1 && initHiZero &&
+		nodeOff > 0 && nodeOff < 4096 && nodeOff%uint64(ptrWords*4) == 0
+}
+
+func isValidMuintptrWord(schedWords *[256]uint32, idx, ptrWords int) bool {
+	addr := loadPtrWord(schedWords, idx, ptrWords)
+	return addr == 0 || (addr > 4096 && addr%uint64(ptrWords*4) == 0)
+}
+
+func detectSchedMidleLayout(schedWords *[256]uint32, maxMIdx, ptrWords int) (isListHeadManual bool, lockExtraWords int, ok bool) {
+	baseMidle := 10
+	if ptrWords == 1 {
+		baseMidle = 8
+	}
+	candListHead := maxMIdx - 4 - 3*ptrWords
+	if lockExtra := candListHead - baseMidle; isValidSchedLockExtra(lockExtra) && candListHead%ptrWords == 0 &&
+		isValidListHeadManual(schedWords, candListHead, ptrWords) {
+		return true, lockExtra, true
+	}
+	candPtr := maxMIdx - 4 - ptrWords
+	if lockExtra := candPtr - baseMidle; isValidSchedLockExtra(lockExtra) && candPtr%ptrWords == 0 &&
+		isValidMuintptrWord(schedWords, candPtr, ptrWords) {
+		return false, lockExtra, true
+	}
+	return false, 0, false
+}
+
+func detectSchedProcresizeIdx(schedWords *[256]uint32, pidleIdx, ptrWords int, isListHeadManual bool, lockExtraWords int) int {
+	delta := 54
+	if ptrWords == 2 && isListHeadManual {
+		delta = 56
+	} else if ptrWords == 1 {
+		delta = 29
+		if isListHeadManual {
+			delta = 30
 		}
 	}
-	return -1, -1, -1
+	delta += 3 * lockExtraWords
+	cand := pidleIdx + delta
+	if cand < ptrWords || cand+4 > len(schedWords) || (ptrWords == 2 && cand%2 != 0) {
+		return -1
+	}
+	rt := loadWord64(schedWords, cand)
+	totalTime := loadWord64(schedWords, cand+2)
+	profileHz := int32(atomic.LoadUint32(&schedWords[cand-ptrWords]))
+	if rt == 0 || rt >= math.MaxInt64 || totalTime >= math.MaxInt64 || profileHz < 0 {
+		return -1
+	}
+	return cand
+}
+
+func discoverSchedWordOffsetsFrom(schedWords *[256]uint32, ptrWords, procs int) (int, int) {
+	for i := 12; i+10 < len(schedWords); i++ {
+		if !validateSchedMaxMCount(schedWords, i) {
+			continue
+		}
+		isListHeadManual, lockExtraWords, ok := detectSchedMidleLayout(schedWords, i, ptrWords)
+		if !ok {
+			continue
+		}
+		pidleIdx := i + 6
+		if ptrWords == 1 && !isListHeadManual {
+			pidleIdx = i + 5
+		}
+		if !validateSchedPidle(schedWords, pidleIdx, ptrWords, procs) {
+			continue
+		}
+		procresizeIdx := detectSchedProcresizeIdx(schedWords, pidleIdx, ptrWords, isListHeadManual, lockExtraWords)
+		return pidleIdx, procresizeIdx
+	}
+	return -1, -1
+}
+
+func discoverSchedWordOffsets() (int, int) {
+	ptrWords := int(unsafe.Sizeof(uintptr(0)) / 4)
+	bestPidle, bestProcresize := -1, -1
+	for attempt := range 8 {
+		if attempt > 0 {
+			runtime.Gosched()
+		}
+		pidleIdx, procresizeIdx := discoverSchedWordOffsetsFrom(&runtimeSched, ptrWords, runtime.GOMAXPROCS(0))
+		if pidleIdx >= 0 && procresizeIdx >= 0 {
+			return pidleIdx, procresizeIdx
+		}
+		if pidleIdx >= 0 {
+			bestPidle, bestProcresize = pidleIdx, procresizeIdx
+		}
+	}
+	return bestPidle, bestProcresize
 }
 
 func isActiveP(pid int) bool {
@@ -260,22 +643,31 @@ func isActiveP(pid int) bool {
 	return activePMask[word].Load()&bit != 0
 }
 
-func markActiveP(pid int, pWords *[256]uint32) {
+func markActiveP(pid int, pWords *[256]uint32) bool {
 	if pid < 0 || pid >= len(activePPtrs) || pWords == nil {
-		return
+		return false
 	}
 	word, bit := pid/64, uint64(1)<<(uint(pid)%64)
 	for {
 		old := activePMask[word].Load()
 		if old&bit != 0 {
-			return
+			return activePReadyMask[word].Load()&bit != 0
 		}
 		if activePMask[word].CompareAndSwap(old, old|bit) {
 			idx := int(activePCount.Add(1) - 1)
 			activePPtrs[idx].Store(pWords)
-			return
+			activePReadyMask[word].Or(bit)
+			return true
 		}
 	}
+}
+
+func activePMaskPopcount() int {
+	var total int
+	for i := range len(activePMask) {
+		total += bits.OnesCount64(activePMask[i].Load())
+	}
+	return total
 }
 
 func registerKnownP(pid int, pWords *[256]uint32) {
@@ -292,51 +684,7 @@ func registerKnownP(pid int, pWords *[256]uint32) {
 		}
 	}
 	if pGoidcacheIdx >= 0 && !isActiveP(pid) {
-		markActiveP(pid, pWords)
-	}
-}
-
-func registerAllpSliceElements(allpBase unsafe.Pointer, allpLen int) {
-	for i := range allpLen {
-		elemPtr := (*unsafe.Pointer)(unsafe.Add(allpBase, uintptr(i)*unsafe.Sizeof(uintptr(0))))
-		pAddr := uintptr(atomic.LoadPointer(elemPtr))
-		if pAddr <= 4096 || pAddr%unsafe.Alignof(uintptr(0)) != 0 {
-			continue
-		}
-		pWords := (*[256]uint32)(atomic.LoadPointer(elemPtr))
-		if pWords != nil &&
-			int(int32(atomic.LoadUint32(&pWords[0]))) == i &&
-			atomic.LoadUint32(&pWords[1]) <= 4 {
-			registerKnownP(i, pWords)
-		}
-	}
-}
-
-func scanAllpFromIdleM(schedWords *[256]uint32) {
-	if schedMidleWordIdx < 0 || mAllpSnapWordIdx < 0 {
-		return
-	}
-	mAddr := loadPtrUintptr(schedWords, schedMidleWordIdx)
-	if mAddr <= 4096 || mAddr%unsafe.Alignof(uintptr(0)) != 0 {
-		return
-	}
-	idleM := loadWordPtr(schedWords, schedMidleWordIdx)
-	if idleM == nil {
-		return
-	}
-	ptrWords := int(unsafe.Sizeof(uintptr(0)) / 4)
-	dataAddr := loadPtrUintptr(idleM, mAllpSnapWordIdx)
-	allpLen := int(loadPtrUintptr(idleM, mAllpSnapWordIdx+ptrWords))
-	allpCap := int(loadPtrUintptr(idleM, mAllpSnapWordIdx+2*ptrWords))
-	if dataAddr <= 4096 || dataAddr%unsafe.Alignof(uintptr(0)) != 0 ||
-		allpLen <= 0 || allpLen > len(knownPPtrs) {
-		return
-	}
-	if allpCap > allpLen && allpCap <= len(knownPPtrs) {
-		allpLen = allpCap
-	}
-	if allpBase := atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&idleM[mAllpSnapWordIdx]))); allpBase != nil {
-		registerAllpSliceElements(allpBase, allpLen)
+		_ = markActiveP(pid, pWords)
 	}
 }
 
@@ -345,7 +693,6 @@ func scanIdlePsFromSched() {
 		return
 	}
 	schedWords := &runtimeSched
-	scanAllpFromIdleM(schedWords)
 	pAddr := loadPtrUintptr(schedWords, schedPidleWordIdx)
 	if pAddr <= 4096 || pAddr%unsafe.Alignof(uintptr(0)) != 0 {
 		return
@@ -383,12 +730,44 @@ func registerCurrentPAndScanIdle() {
 	runtimeProcUnpin()
 }
 
-func syncActivePPtrs(goidgen uint64) {
-	scanIdlePsFromSched()
-	procs := runtime.GOMAXPROCS(0)
-	limit := min(max(int(maxKnownPID.Load())+1, procs), len(knownPPtrs))
+func loadSchedResizeTime(schedWords *[256]uint32) uint64 {
+	if schedProcresizeWordIdx < 0 {
+		return 0
+	}
+	return loadWord64(schedWords, schedProcresizeWordIdx)
+}
+
+func updateCachedProcsResize(procs int32, resizeTime uint64) {
+	for {
+		cur := cachedProcsResize.Load()
+		if cur != nil && cur.resizeTime >= resizeTime {
+			return
+		}
+		if cachedProcsResize.CompareAndSwap(cur, &procsResizeSnap{procs: procs, resizeTime: resizeTime}) {
+			return
+		}
+	}
+}
+
+func cacheUnsupportedProcsResize(schedWords *[256]uint32, procs int, resizeTimeBefore uint64) {
+	if procs > len(knownPPtrs) && schedProcresizeWordIdx >= 0 &&
+		loadWord64(schedWords, schedProcresizeWordIdx) == resizeTimeBefore {
+		updateCachedProcsResize(int32(procs), resizeTimeBefore)
+	}
+}
+
+func updateLastActiveGoidgen(goidgen uint64) {
+	for {
+		cur := lastActiveGoidgen.Load()
+		if cur >= goidgen || lastActiveGoidgen.CompareAndSwap(cur, goidgen) {
+			return
+		}
+	}
+}
+
+func scanKnownPsForSync(limit, procs int, goidgen uint64) (uint64, bool, bool) {
 	allKnown := procs > 0 && procs <= len(knownPPtrs)
-	sawLatestBatch := goidgen == 0
+	var maxEnd uint64
 	for i := range limit {
 		pWords := knownPPtrs[i].Load()
 		if pWords == nil {
@@ -397,29 +776,70 @@ func syncActivePPtrs(goidgen uint64) {
 			}
 			continue
 		}
-		markActiveP(i, pWords)
-		cache := loadWord64(pWords, pGoidcacheIdx)
+		if !markActiveP(i, pWords) {
+			return 0, false, false
+		}
 		end := loadWord64(pWords, pGoidcacheIdx+2)
-		if end == goidgen+1 && end >= cache && end-cache <= 15 {
-			sawLatestBatch = true
+		cache := loadWord64(pWords, pGoidcacheIdx)
+		if end != loadWord64(pWords, pGoidcacheIdx+2) || end < cache || end-cache > 15 || end > goidgen+1 {
+			return 0, false, false
+		}
+		if end > maxEnd {
+			maxEnd = end
 		}
 	}
-	if !allKnown {
+	return maxEnd, allKnown, true
+}
+
+func syncActivePPtrs(goidgen uint64) {
+	schedWords := &runtimeSched
+	resizeTimeBefore := loadSchedResizeTime(schedWords)
+	procs := runtime.GOMAXPROCS(0)
+	if procs <= 0 || procs > len(knownPPtrs) {
+		cacheUnsupportedProcsResize(schedWords, procs, resizeTimeBefore)
 		return
 	}
-	schedWords := &runtimeSched
-	if schedProcresizeWordIdx >= 0 {
-		cachedProcs.Store(int32(procs))
-		cachedResizeTime.Store(loadWord64(schedWords, schedProcresizeWordIdx))
+	scanIdlePsFromSched()
+	limit := min(max(int(maxKnownPID.Load())+1, procs), len(knownPPtrs))
+	maxEnd, allKnown, valid := scanKnownPsForSync(limit, procs, goidgen)
+	if !allKnown || !valid || loadWord64(schedWords, 0) != goidgen {
+		return
 	}
-	if sawLatestBatch && goidgen != 0 {
-		lastActiveGoidgen.Store(goidgen)
+	if schedProcresizeWordIdx >= 0 {
+		if loadWord64(schedWords, schedProcresizeWordIdx) != resizeTimeBefore {
+			return
+		}
+		updateCachedProcsResize(int32(procs), resizeTimeBefore)
+	}
+	// Accept either an exact latest per-P batch (end == goidgen+1) or up to 15
+	// single-goid newextram increments after the latest batch, while still
+	// rejecting an in-flight newproc1 batch refill (+16) before goidcacheend is stored.
+	if goidgen != 0 && maxEnd > 0 && (goidgen+1)-maxEnd < 16 {
+		updateLastActiveGoidgen(goidgen)
+	}
+}
+
+func initSchedFastPtrs() {
+	if !isLittleEndianHost() || schedProcresizeWordIdx < 0 || schedProcresizeWordIdx+1 >= len(runtimeSched) {
+		return
+	}
+	if p := unsafe.Pointer(&runtimeSched[0]); uintptr(p)&7 == 0 {
+		schedGoidgenPtr = (*uint64)(p)
+	}
+	if p := unsafe.Pointer(&runtimeSched[schedProcresizeWordIdx]); uintptr(p)&7 == 0 {
+		schedProcresizePtr = (*uint64)(p)
 	}
 }
 
 func discoverRuntimeGoidOffsets() {
-	mPWordIdx, mAllpSnapWordIdx = discoverMPWordIdx()
-	schedPidleWordIdx, schedMidleWordIdx, schedProcresizeWordIdx = discoverSchedWordOffsets()
+	if !isLittleEndianHost() {
+		return
+	}
+	mPWordIdx = discoverMPWordIdx()
+	mCurgWordIdx = discoverCurgWordIdx(mPWordIdx)
+	gGoidByteOff, gParentGoidByteOff = discoverGoidOffsets(mCurgWordIdx)
+	schedPidleWordIdx, schedProcresizeWordIdx = discoverSchedWordOffsets()
+	initSchedFastPtrs()
 	if mPWordIdx >= 0 {
 		registerCurrentPAndScanIdle()
 	}
@@ -429,15 +849,19 @@ func discoverRuntimeGoidOffsets() {
 	}
 	registerCurrentPAndScanIdle()
 	procs := runtime.GOMAXPROCS(0)
-	if int(knownPCount.Load()) < procs {
+	if procs > 0 && procs <= len(knownPPtrs) && int(knownPCount.Load()) < procs {
+		var ready sync.WaitGroup
 		var wg sync.WaitGroup
 		release := make(chan struct{})
+		ready.Add(procs)
 		for range procs {
 			wg.Go(func() {
 				registerCurrentPAndScanIdle()
+				ready.Done()
 				<-release
 			})
 		}
+		ready.Wait()
 		close(release)
 		wg.Wait()
 		registerCurrentPAndScanIdle()
@@ -461,156 +885,395 @@ func loadOrRegisterCurrentP(pid int) *[256]uint32 {
 	return curP
 }
 
-func loadPTicks(pWords *[256]uint32, ptrWords int) uint64 {
-	schedTick := atomic.LoadUint32(&pWords[2+ptrWords])
-	sysTick := atomic.LoadUint32(&pWords[3+ptrWords])
-	return uint64(schedTick) | (uint64(sysTick) << 32)
+func matchesGoidSnapHeaderPtrs(goidgenPtr, resizePtr *uint64, s *goidFastSnap) bool {
+	if atomic.LoadUint64(goidgenPtr) != s.goidgen {
+		return false
+	}
+	if atomic.LoadUint64(resizePtr) != s.resizeTime {
+		return false
+	}
+	return activePCount.Load() == s.activeCount
 }
 
-func readHeadIdlePState(schedWords *[256]uint32, ptrWords int) (int32, uintptr, uint64, uint64) {
-	if schedPidleWordIdx < 0 {
-		return 0, 0, 0, 0
+func matchesGoidSnapHeader(s *goidFastSnap) bool {
+	if schedGoidgenPtr != nil && schedProcresizePtr != nil {
+		return matchesGoidSnapHeaderPtrs(schedGoidgenPtr, schedProcresizePtr, s)
 	}
-	npidle := int32(atomic.LoadUint32(&schedWords[schedPidleWordIdx+ptrWords]))
-	headP := loadWordPtr(schedWords, schedPidleWordIdx)
-	pidleAddr := uintptr(unsafe.Pointer(headP))
-	if pidleAddr <= 4096 || pidleAddr%unsafe.Alignof(uintptr(0)) != 0 {
-		return npidle, 0, 0, 0
-	}
-	return npidle, pidleAddr, loadWord64(headP, pGoidcacheIdx), loadPTicks(headP, ptrWords)
+	return loadWord64(&runtimeSched, 0) == s.goidgen &&
+		loadWord64(&runtimeSched, schedProcresizeWordIdx) == s.resizeTime &&
+		activePCount.Load() == s.activeCount
 }
 
-func matchesHeadIdleP(s *goidFastSnap, schedWords *[256]uint32, ptrWords int) bool {
-	if s.procs == 1 {
+func unalignedWatchedLen(u *[]goidUnalignedWatchEntry) int {
+	if u == nil {
+		return 0
+	}
+	return len(*u)
+}
+
+func matchesAlignedWatchedPs(watched []goidWatchEntry) bool {
+	for _, e := range watched {
+		if e.ptr == nil {
+			return false
+		}
+		if atomic.LoadUint64(e.ptr) != e.goid {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesUnalignedWatchedPs(u *[]goidUnalignedWatchEntry) bool {
+	if u == nil {
 		return true
 	}
-	if s.pidleAddr == 0 {
+	for _, e := range *u {
+		pWords := activePPtrs[e.idx].Load()
+		if pWords == nil || loadWord64(pWords, pGoidcacheIdx) != e.goid {
+			return false
+		}
+	}
+	return true
+}
+
+//go:noinline
+func matchesGoidFastSnapSlow(s *goidFastSnap) bool {
+	if len(s.watched)+unalignedWatchedLen(s.unaligned) != int(s.watchedCount) {
 		return false
 	}
-	npidle := int32(atomic.LoadUint32(&schedWords[schedPidleWordIdx+ptrWords]))
-	headP := loadWordPtr(schedWords, schedPidleWordIdx)
-	if npidle != s.procs-1 || uintptr(unsafe.Pointer(headP)) != s.pidleAddr {
+	if !matchesGoidSnapHeader(s) {
 		return false
 	}
-	return loadWord64(headP, pGoidcacheIdx) == s.headPGoid && loadPTicks(headP, ptrWords) == s.headTicks
+	if s.watchedCount == 0 {
+		return true
+	}
+	if !matchesAlignedWatchedPs(s.watched) {
+		return false
+	}
+	if s.unaligned != nil && !matchesUnalignedWatchedPs(s.unaligned) {
+		return false
+	}
+	return matchesGoidSnapHeader(s)
 }
 
 func matchesGoidFastSnap(s *goidFastSnap) bool {
-	if s.procs <= 0 || mPWordIdx < 0 || pGoidcacheIdx < 0 || schedProcresizeWordIdx < 0 {
+	if !s.watchedValid || pGoidcacheIdx < 0 || schedProcresizeWordIdx < 0 || int(s.watchedCount) > len(activePPtrs) {
 		return false
 	}
-	pid := runtimeProcPin()
-	if int32(pid) != s.pid {
-		runtimeProcUnpin()
+	goidgenPtr, resizePtr := schedGoidgenPtr, schedProcresizePtr
+	if goidgenPtr == nil || resizePtr == nil || s.unaligned != nil {
+		return matchesGoidFastSnapSlow(s)
+	}
+	if len(s.watched) != int(s.watchedCount) {
 		return false
 	}
-	curP := knownPPtrs[pid].Load()
-	schedWords := &runtimeSched
+	if !matchesGoidSnapHeaderPtrs(goidgenPtr, resizePtr, s) {
+		return false
+	}
+	if s.watchedCount == 0 {
+		return true
+	}
+	if !matchesAlignedWatchedPs(s.watched) {
+		return false
+	}
+	return matchesGoidSnapHeaderPtrs(goidgenPtr, resizePtr, s)
+}
+
+func recordWatchedGoidP(snap *goidFastSnap, pWords *[256]uint32, idx int, procs int32, cache uint64) bool {
+	pid := int32(atomic.LoadUint32(&pWords[0]))
+	if pid < 0 {
+		return false
+	}
+	if pid >= procs {
+		return true
+	}
+	if int(snap.watchedCount) >= len(activePPtrs) || idx < 0 || idx >= len(activePPtrs) {
+		return false
+	}
+	ptrAddr := unsafe.Pointer(&pWords[pGoidcacheIdx])
+	if uintptr(ptrAddr)&7 == 0 {
+		if snap.watched == nil {
+			initCap := min(len(activePPtrs), max(int(procs), 32))
+			snap.watched = make([]goidWatchEntry, 0, initCap)
+		}
+		snap.watched = append(snap.watched, goidWatchEntry{
+			ptr:  (*uint64)(ptrAddr),
+			goid: cache,
+		})
+	} else {
+		if snap.unaligned == nil {
+			initCap := min(len(activePPtrs), max(int(procs), 32))
+			u := make([]goidUnalignedWatchEntry, 0, initCap)
+			snap.unaligned = &u
+		}
+		*snap.unaligned = append(*snap.unaligned, goidUnalignedWatchEntry{
+			goid: cache,
+			idx:  uint8(idx),
+		})
+	}
+	snap.watchedCount++
+	return true
+}
+
+func loadActivePGoidCache(pWords *[256]uint32) (cache, diff uint64, ok bool) {
+	if pWords == nil {
+		return 0, 0, false
+	}
+	end := loadWord64(pWords, pGoidcacheIdx+2)
+	cache = loadWord64(pWords, pGoidcacheIdx)
+	if end != loadWord64(pWords, pGoidcacheIdx+2) || end < cache || end-cache > 15 {
+		return 0, 0, false
+	}
+	return cache, end - cache, true
+}
+
+func isActivePCountConsistent(n int, procs int32, checkResize bool) bool {
+	if activePMaskPopcount() != n {
+		return false
+	}
+	return !checkResize || (schedProcresizeWordIdx >= 0 && procs > 0 && n >= int(procs))
+}
+
+func allOtherPsIdle(schedWords *[256]uint32, procs int32) bool {
+	if schedPidleWordIdx < 0 || schedProcresizeWordIdx < 0 || procs <= 0 {
+		return false
+	}
+	if procs == 1 {
+		return true
+	}
 	ptrWords := int(unsafe.Sizeof(uintptr(0)) / 4)
-	if curP == nil || loadWord64(schedWords, 0) != s.goidgen ||
-		loadWord64(schedWords, schedProcresizeWordIdx) != s.resizeTime ||
-		loadWord64(curP, pGoidcacheIdx) != s.curPGoid || loadPTicks(curP, ptrWords) != s.curPTicks {
-		runtimeProcUnpin()
+	return int32(atomic.LoadUint32(&schedWords[schedPidleWordIdx+ptrWords])) == procs-1
+}
+
+func validateGoidFastSnapPost(schedWords *[256]uint32, goidgen, resizeTime, unused uint64, n int, resizeChecked bool) bool {
+	if loadWord64(schedWords, 0) != goidgen || int(activePCount.Load()) != n ||
+		activePMaskPopcount() != n || goidgen < unused {
 		return false
 	}
-	ok := matchesHeadIdleP(s, schedWords, ptrWords)
-	runtimeProcUnpin()
-	return ok
+	return !resizeChecked || loadWord64(schedWords, schedProcresizeWordIdx) == resizeTime
+}
+
+func attachGoidSnapReuseBuffers(reuse, snap *goidFastSnap, watchIdle bool) {
+	if reuse == nil || !watchIdle {
+		return
+	}
+	reuse.watchedValid = false
+	reuse.watchedCount = 0
+	reuse.watched = reuse.watched[:0]
+	snap.watched = reuse.watched
+	if reuse.unaligned != nil {
+		*reuse.unaligned = (*reuse.unaligned)[:0]
+		snap.unaligned = reuse.unaligned
+	}
+}
+
+func clearWatchedGoidEntries(snap *goidFastSnap) {
+	snap.watched = snap.watched[:0]
+	if snap.unaligned != nil {
+		*snap.unaligned = (*snap.unaligned)[:0]
+	}
+	snap.watchedCount = 0
+}
+
+func preserveGoidSnapReuseBuffers(reuse, snap *goidFastSnap, resetUnaligned bool) {
+	if reuse == nil {
+		return
+	}
+	if cap(snap.watched) > cap(reuse.watched) {
+		reuse.watched = snap.watched[:0]
+	}
+	if snap.unaligned != nil {
+		if resetUnaligned {
+			*snap.unaligned = (*snap.unaligned)[:0]
+		}
+		reuse.unaligned = snap.unaligned
+	}
+}
+
+func resetUnalignedWatchEntries(s *goidFastSnap) {
+	if s != nil && s.unaligned != nil {
+		*s.unaligned = (*s.unaligned)[:0]
+	}
+}
+
+func sumActivePUnusedGoidsWithWatchReuse(
+	schedWords *[256]uint32,
+	goidgen, resizeTime uint64,
+	procs int32,
+	checkResize, watchIdle bool,
+	reuse *goidFastSnap,
+) (goidFastSnap, bool) {
+	n := int(activePCount.Load())
+	if !isActivePCountConsistent(n, procs, checkResize) {
+		return goidFastSnap{}, false
+	}
+	var unused uint64
+	snap := goidFastSnap{
+		goidgen:     goidgen,
+		resizeTime:  resizeTime,
+		activeCount: int32(n),
+	}
+	attachGoidSnapReuseBuffers(reuse, &snap, watchIdle)
+	watchOK := watchIdle
+	for i := range n {
+		pWords := activePPtrs[i].Load()
+		cache, diff, ok := loadActivePGoidCache(pWords)
+		if !ok {
+			preserveGoidSnapReuseBuffers(reuse, &snap, true)
+			return goidFastSnap{}, false
+		}
+		unused += diff
+		if watchOK && diff > 0 {
+			watchOK = recordWatchedGoidP(&snap, pWords, i, procs, cache)
+		}
+	}
+	postIdle := watchIdle && (procs <= 1 || allOtherPsIdle(schedWords, procs))
+	resizeChecked := checkResize && schedProcresizeWordIdx >= 0
+	if !validateGoidFastSnapPost(schedWords, goidgen, resizeTime, unused, n, resizeChecked) {
+		preserveGoidSnapReuseBuffers(reuse, &snap, true)
+		return goidFastSnap{}, false
+	}
+	if !postIdle || !watchOK {
+		watchOK = false
+		clearWatchedGoidEntries(&snap)
+	}
+	preserveGoidSnapReuseBuffers(reuse, &snap, false)
+	snap.goidSum = goidgen - unused
+	snap.watchedValid = watchOK
+	snap.quiescent = postIdle && resizeChecked
+	return snap, true
+}
+
+func sumActivePUnusedGoidsWithWatch(schedWords *[256]uint32, goidgen, resizeTime uint64, procs int32, checkResize, watchIdle bool) (goidFastSnap, bool) {
+	return sumActivePUnusedGoidsWithWatchReuse(schedWords, goidgen, resizeTime, procs, checkResize, watchIdle, nil)
 }
 
 func sumActivePUnusedGoids(schedWords *[256]uint32, goidgen uint64) (uint64, bool) {
-	n := int(activePCount.Load())
-	var unused uint64
-	for i := range n {
-		pWords := activePPtrs[i].Load()
-		if pWords == nil {
-			continue
-		}
-		end := loadWord64(pWords, pGoidcacheIdx+2)
-		cache := loadWord64(pWords, pGoidcacheIdx)
-		if end != loadWord64(pWords, pGoidcacheIdx+2) || end < cache || end-cache > 15 {
-			return 0, false
-		}
-		unused += end - cache
-	}
-	if loadWord64(schedWords, 0) != goidgen || int(activePCount.Load()) != n || goidgen < unused {
-		return 0, false
-	}
-	return goidgen - unused, true
+	snap, ok := sumActivePUnusedGoidsWithWatch(schedWords, goidgen, 0, 0, false, false)
+	return snap.goidSum, ok
 }
 
 func loadSchedGoidAndResize(schedWords *[256]uint32) (uint64, uint64) {
-	goidgen := loadWord64(schedWords, 0)
-	var resizeTime uint64
-	if schedProcresizeWordIdx >= 0 {
-		resizeTime = loadWord64(schedWords, schedProcresizeWordIdx)
-	}
-	return goidgen, resizeTime
+	return loadWord64(schedWords, 0), loadSchedResizeTime(schedWords)
 }
 
-func isSyncedActiveGoidState(goidgen, resizeTime uint64) bool {
-	if goidgen != 0 && goidgen != lastActiveGoidgen.Load() {
+func isCachedProcsUnsupported(resizeTime uint64) bool {
+	if schedProcresizeWordIdx < 0 {
 		return false
 	}
-	return schedProcresizeWordIdx < 0 || resizeTime == cachedResizeTime.Load()
+	pr := cachedProcsResize.Load()
+	return pr != nil && pr.resizeTime == resizeTime && pr.procs > int32(len(knownPPtrs))
 }
 
-func ensureSyncedActiveGoidState(schedWords *[256]uint32) (uint64, uint64, bool) {
+func isSyncedActiveGoidState(goidgen, resizeTime uint64) (int32, bool) {
+	if schedProcresizeWordIdx < 0 {
+		return 0, false
+	}
+	if goidgen != 0 && goidgen != lastActiveGoidgen.Load() {
+		return 0, false
+	}
+	pr := cachedProcsResize.Load()
+	if pr == nil || pr.resizeTime != resizeTime || pr.procs <= 0 || pr.procs > int32(len(knownPPtrs)) {
+		return 0, false
+	}
+	return pr.procs, true
+}
+
+func ensureSyncedActiveGoidState(schedWords *[256]uint32) (uint64, uint64, int32, bool) {
+	if schedProcresizeWordIdx < 0 {
+		return 0, 0, 0, false
+	}
 	goidgen, resizeTime := loadSchedGoidAndResize(schedWords)
-	if isSyncedActiveGoidState(goidgen, resizeTime) {
-		return goidgen, resizeTime, true
+	if isCachedProcsUnsupported(resizeTime) {
+		return 0, 0, 0, false
+	}
+	if procs, ok := isSyncedActiveGoidState(goidgen, resizeTime); ok {
+		return goidgen, resizeTime, procs, true
 	}
 	syncActivePPtrs(goidgen)
 	goidgen, resizeTime = loadSchedGoidAndResize(schedWords)
-	return goidgen, resizeTime, isSyncedActiveGoidState(goidgen, resizeTime)
+	procs, ok := isSyncedActiveGoidState(goidgen, resizeTime)
+	return goidgen, resizeTime, procs, ok
 }
 
-func captureGoidFastSnap() (goidFastSnap, bool) {
-	if mPWordIdx < 0 || pGoidcacheIdx < 0 {
-		return goidFastSnap{}, false
+func loadRuntimeSchedResizeTime() uint64 {
+	if schedProcresizeWordIdx < 0 {
+		return 0
 	}
+	if schedProcresizePtr != nil {
+		return atomic.LoadUint64(schedProcresizePtr)
+	}
+	return loadSchedResizeTime(&runtimeSched)
+}
+
+func canCaptureQuiescentGoidFastSnap() bool {
+	if mPWordIdx < 0 || pGoidcacheIdx < 0 || schedPidleWordIdx < 0 || schedProcresizeWordIdx < 0 {
+		return false
+	}
+	if pr := cachedProcsResize.Load(); pr != nil &&
+		pr.resizeTime == loadRuntimeSchedResizeTime() &&
+		(pr.procs <= 0 || pr.procs > int32(len(knownPPtrs)) || !allOtherPsIdle(&runtimeSched, pr.procs)) {
+		return false
+	}
+	return true
+}
+
+func pinCurrentPForGoidSnap() bool {
 	pid := runtimeProcPin()
-	if pid < 0 || pid >= len(knownPPtrs) {
-		runtimeProcUnpin()
+	if pid >= 0 && pid < len(knownPPtrs) && loadOrRegisterCurrentP(pid) != nil {
+		return true
+	}
+	runtimeProcUnpin()
+	if pid >= len(knownPPtrs) {
+		schedWords := &runtimeSched
+		resizeTimeBefore := loadSchedResizeTime(schedWords)
+		cacheUnsupportedProcsResize(schedWords, runtime.GOMAXPROCS(0), resizeTimeBefore)
+	}
+	return false
+}
+
+func captureQuiescentGoidFastSnap(reuse *goidFastSnap) (goidFastSnap, bool) {
+	if !canCaptureQuiescentGoidFastSnap() {
 		return goidFastSnap{}, false
 	}
-	curP := loadOrRegisterCurrentP(pid)
-	if curP == nil {
-		runtimeProcUnpin()
+	if !pinCurrentPForGoidSnap() {
 		return goidFastSnap{}, false
 	}
 	schedWords := &runtimeSched
-	goidgen, resizeTime, synced := ensureSyncedActiveGoidState(schedWords)
+	goidgen, resizeTime, procs, synced := ensureSyncedActiveGoidState(schedWords)
+	if !synced || !allOtherPsIdle(schedWords, procs) {
+		runtimeProcUnpin()
+		return goidFastSnap{}, false
+	}
+	snap, ok := sumActivePUnusedGoidsWithWatchReuse(schedWords, goidgen, resizeTime, procs, true, true, reuse)
+	runtimeProcUnpin()
+	if !ok || !snap.quiescent {
+		resetUnalignedWatchEntries(reuse)
+		return goidFastSnap{}, false
+	}
+	return snap, true
+}
+
+func captureGoidFastSnap() (goidFastSnap, bool) {
+	if mPWordIdx < 0 || pGoidcacheIdx < 0 || schedProcresizeWordIdx < 0 {
+		return goidFastSnap{}, false
+	}
+	if isCachedProcsUnsupported(loadRuntimeSchedResizeTime()) {
+		return goidFastSnap{}, false
+	}
+	if !pinCurrentPForGoidSnap() {
+		return goidFastSnap{}, false
+	}
+	schedWords := &runtimeSched
+	goidgen, resizeTime, procs, synced := ensureSyncedActiveGoidState(schedWords)
 	if !synced {
 		runtimeProcUnpin()
 		return goidFastSnap{}, false
 	}
-	curPGoid := loadWord64(curP, pGoidcacheIdx)
-	sum, ok := sumActivePUnusedGoids(schedWords, goidgen)
-	if !ok {
-		runtimeProcUnpin()
-		return goidFastSnap{}, false
-	}
-	ptrWords := int(unsafe.Sizeof(uintptr(0)) / 4)
-	curPTicks := loadPTicks(curP, ptrWords)
-	procs := cachedProcs.Load()
-	npidle, pidleAddr, headPGoid, headTicks := readHeadIdlePState(schedWords, ptrWords)
-	if procs <= 0 || npidle != procs-1 {
-		pidleAddr = 0
-	}
+	allOtherIdle := allOtherPsIdle(schedWords, procs)
+	snap, ok := sumActivePUnusedGoidsWithWatch(schedWords, goidgen, resizeTime, procs, true, allOtherIdle)
 	runtimeProcUnpin()
-	return goidFastSnap{
-		goidgen:    goidgen,
-		resizeTime: resizeTime,
-		curPGoid:   curPGoid,
-		curPTicks:  curPTicks,
-		headPGoid:  headPGoid,
-		headTicks:  headTicks,
-		goidSum:    sum,
-		pidleAddr:  pidleAddr,
-		pid:        int32(pid),
-		procs:      procs,
-	}, true
+	return snap, ok
 }
 
 func currentGoroutinesCreatedFast() (uint64, bool) {
@@ -624,17 +1287,35 @@ const (
 	evictLabelRingMask      = evictLabelRingSize - 1
 )
 
+type evictTagEntry struct {
+	wp      weak.Pointer[byte]
+	coordID uint64
+}
+
 type evictTagCleanupArg struct {
 	addr uintptr
 	wp   weak.Pointer[byte]
 }
 
+type samplerTagEntry struct {
+	wp      weak.Pointer[byte]
+	coordID uint64
+}
+
+type samplerTagCleanupArg struct {
+	addr uintptr
+	wp   weak.Pointer[byte]
+}
+
 var (
-	globalEvictTagsMu sync.RWMutex
-	globalEvictTags   = make(map[uintptr]weak.Pointer[byte])
+	nextCoordID         atomic.Uint64
+	globalEvictTagsMu   sync.RWMutex
+	globalEvictTags     = make(map[uintptr]evictTagEntry)
+	globalSamplerTagsMu sync.RWMutex
+	globalSamplerTags   = make(map[uintptr]samplerTagEntry)
 )
 
-func registerGlobalEvictTag(tag unsafe.Pointer) {
+func registerGlobalEvictTag(tag unsafe.Pointer, coordID uint64) {
 	if tag == nil {
 		return
 	}
@@ -642,14 +1323,14 @@ func registerGlobalEvictTag(tag unsafe.Pointer) {
 	addr := uintptr(tag)
 	wp := weak.Make(ptr)
 	globalEvictTagsMu.Lock()
-	globalEvictTags[addr] = wp
+	globalEvictTags[addr] = evictTagEntry{wp: wp, coordID: coordID}
 	globalEvictTagsMu.Unlock()
 	runtime.AddCleanup(ptr, unregisterGlobalEvictTag, evictTagCleanupArg{addr: addr, wp: wp})
 }
 
 func unregisterGlobalEvictTag(arg evictTagCleanupArg) {
 	globalEvictTagsMu.Lock()
-	if cur, ok := globalEvictTags[arg.addr]; ok && (cur == arg.wp || cur.Value() == nil) {
+	if cur, ok := globalEvictTags[arg.addr]; ok && (cur.wp == arg.wp || cur.wp.Value() == nil) {
 		delete(globalEvictTags, arg.addr)
 	}
 	globalEvictTagsMu.Unlock()
@@ -660,12 +1341,22 @@ func isAnyEvictRingTag(label unsafe.Pointer) bool {
 		return false
 	}
 	globalEvictTagsMu.RLock()
-	wp, ok := globalEvictTags[uintptr(label)]
+	entry, ok := globalEvictTags[uintptr(label)]
 	globalEvictTagsMu.RUnlock()
-	return ok && wp.Value() == (*byte)(label)
+	return ok && entry.wp.Value() == (*byte)(label)
 }
 
-func newEvictLabelRing() *[evictLabelRingSize]unsafe.Pointer {
+func isCoordEvictRingTag(label unsafe.Pointer, coordID uint64) bool {
+	if label == nil || coordID == 0 {
+		return false
+	}
+	globalEvictTagsMu.RLock()
+	entry, ok := globalEvictTags[uintptr(label)]
+	globalEvictTagsMu.RUnlock()
+	return ok && entry.coordID == coordID && entry.wp.Value() == (*byte)(label)
+}
+
+func newEvictLabelRing(coordID uint64) *[evictLabelRingSize]unsafe.Pointer {
 	tags := new([evictLabelRingSize]unsafe.Pointer)
 	prev := runtimeGetProfLabel()
 	defer runtimeSetProfLabel(prev)
@@ -675,9 +1366,49 @@ func newEvictLabelRing() *[evictLabelRingSize]unsafe.Pointer {
 		pprof.SetGoroutineLabels(pprof.WithLabels(bg, emptyLabels))
 		tag := runtimeGetProfLabel()
 		tags[i] = tag
-		registerGlobalEvictTag(tag)
+		registerGlobalEvictTag(tag, coordID)
 	}
 	return tags
+}
+
+func registerGlobalSamplerTag(tag unsafe.Pointer, coordID uint64) {
+	if tag == nil {
+		return
+	}
+	ptr := (*byte)(tag)
+	addr := uintptr(tag)
+	wp := weak.Make(ptr)
+	globalSamplerTagsMu.Lock()
+	globalSamplerTags[addr] = samplerTagEntry{wp: wp, coordID: coordID}
+	globalSamplerTagsMu.Unlock()
+	runtime.AddCleanup(ptr, unregisterGlobalSamplerTag, samplerTagCleanupArg{addr: addr, wp: wp})
+}
+
+func unregisterGlobalSamplerTag(arg samplerTagCleanupArg) {
+	globalSamplerTagsMu.Lock()
+	if cur, ok := globalSamplerTags[arg.addr]; ok && (cur.wp == arg.wp || cur.wp.Value() == nil) {
+		delete(globalSamplerTags, arg.addr)
+	}
+	globalSamplerTagsMu.Unlock()
+}
+
+func isCoordSamplerRingTag(label unsafe.Pointer, coordID uint64) bool {
+	if label == nil || coordID == 0 {
+		return false
+	}
+	globalSamplerTagsMu.RLock()
+	entry, ok := globalSamplerTags[uintptr(label)]
+	globalSamplerTagsMu.RUnlock()
+	return ok && entry.coordID == coordID && entry.wp.Value() == (*byte)(label)
+}
+
+func newSamplerTag(coordID uint64) unsafe.Pointer {
+	prev := runtimeGetProfLabel()
+	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels()))
+	tag := runtimeGetProfLabel()
+	runtimeSetProfLabel(prev)
+	registerGlobalSamplerTag(tag, coordID)
+	return tag
 }
 
 type atomicPool[T any] struct {
@@ -750,7 +1481,7 @@ func readGoroutinesCreated() uint64 {
 	return val
 }
 
-func parseDecimalUint64(b []byte) (uint64, int) {
+func parseDelimitedUint64(b []byte, delim byte) uint64 {
 	var id uint64
 	var consumed int
 	for consumed < len(b) {
@@ -761,12 +1492,27 @@ func parseDecimalUint64(b []byte) (uint64, int) {
 		id = id*10 + uint64(c-'0')
 		consumed++
 	}
-	return id, consumed
+	if consumed == 0 || consumed >= len(b) || b[consumed] != delim {
+		return 0
+	}
+	return id
+}
+
+var tracebackAncestorsMarker = []byte("\n[originating from goroutine ")
+
+func trimGoroutineAncestors(blk []byte) []byte {
+	if before, _, ok := bytes.Cut(blk, tracebackAncestorsMarker); ok {
+		return before
+	}
+	return blk
 }
 
 func captureCurrentGoroutineStack() ([]byte, *[4096]byte) {
 	bufPtr := goroutineStackBufPool.Get()
 	n := runtime.Stack(bufPtr[:], false)
+	if idx := bytes.Index(bufPtr[:n], tracebackAncestorsMarker); idx >= 0 {
+		return bufPtr[:idx], bufPtr
+	}
 	if n < len(bufPtr) {
 		return bufPtr[:n], bufPtr
 	}
@@ -775,6 +1521,9 @@ func captureCurrentGoroutineStack() ([]byte, *[4096]byte) {
 	for size := 8192; size <= maxSingleStackSize; size *= 2 {
 		buf := make([]byte, size)
 		n = runtime.Stack(buf, false)
+		if idx := bytes.Index(buf[:n], tracebackAncestorsMarker); idx >= 0 {
+			return buf[:idx], nil
+		}
 		if n < len(buf) || size == maxSingleStackSize {
 			return buf[:n], nil
 		}
@@ -788,25 +1537,119 @@ func releaseCurrentGoroutineStack(bufPtr *[4096]byte) {
 	}
 }
 
+//go:noinline
+func currentGoroutineHasFrame(match func(string) bool) bool {
+	var stackPCs [256]uintptr
+	pcs := stackPCs[:]
+	n := runtime.Callers(2, pcs)
+	for n == len(pcs) && len(pcs) < (1<<20) {
+		pcs = make([]uintptr, len(pcs)*2)
+		n = runtime.Callers(2, pcs)
+	}
+	if n == 0 {
+		return false
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if match(fr.Function) {
+			return true
+		}
+		if !more {
+			return false
+		}
+	}
+}
+
+//go:noinline
+func captureUnelidedCurrentGoroutineStack(actualGID uint64) []byte {
+	var stackPCs [256]uintptr
+	pcs := stackPCs[:]
+	n := runtime.Callers(2, pcs)
+	for n == len(pcs) && len(pcs) < (1<<20) {
+		pcs = make([]uintptr, len(pcs)*2)
+		n = runtime.Callers(2, pcs)
+	}
+	if n == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	buf.Grow(n * 96)
+	fmt.Fprintf(&buf, "goroutine %d [running]:\n", actualGID)
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		fr, more := frames.Next()
+		if fr.Function != "" {
+			fmt.Fprintf(&buf, "%s()\n\t%s:%d +0x0\n", fr.Function, fr.File, fr.Line)
+		}
+		if !more {
+			break
+		}
+	}
+	return buf.Bytes()
+}
+
 func parseStackGoroutineAndParentID(stack []byte) (gid, parentGID uint64) {
 	gid, parentGID, _ = parseStackGoroutineParentAndCreator(stack)
 	return gid, parentGID
 }
 
 func parseStackGoroutineParentAndCreator(stack []byte) (gid, parentGID uint64, creatorFunc []byte) {
+	stack = trimGoroutineAncestors(stack)
 	const prefix = "goroutine "
-	if len(stack) > len(prefix) {
-		gid, _ = parseDecimalUint64(stack[len(prefix):])
+	if bytes.HasPrefix(stack, []byte(prefix)) {
+		gid = parseDelimitedUint64(stack[len(prefix):], ' ')
 	}
 	const createdIn = " in goroutine "
 	if idx := bytes.LastIndex(stack, []byte(createdIn)); idx >= 0 {
-		parentGID, _ = parseDecimalUint64(stack[idx+len(createdIn):])
-		const createdBy = "\ncreated by "
-		if cIdx := bytes.LastIndex(stack[:idx], []byte(createdBy)); cIdx >= 0 {
-			creatorFunc = stack[cIdx+len(createdBy) : idx]
+		if pID := parseDelimitedUint64(stack[idx+len(createdIn):], '\n'); pID != 0 {
+			parentGID = pID
+			const createdBy = "\ncreated by "
+			if cIdx := bytes.LastIndex(stack[:idx], []byte(createdBy)); cIdx >= 0 {
+				creatorFunc = stack[cIdx+len(createdBy) : idx]
+			}
 		}
 	}
 	return gid, parentGID, creatorFunc
+}
+
+const maxAllStacksSize = 16 << 20
+
+func isCompleteAllStacksDump(allStacks []byte) bool {
+	return len(allStacks) > 0 && len(allStacks) < maxAllStacksSize
+}
+
+var (
+	framesElidedMarker     = []byte(" frames elided...")
+	stackUnavailableMarker = []byte("stack unavailable")
+)
+
+func isTaintedFrameAbsentFromBlock(blk, marker []byte) bool {
+	live := trimGoroutineAncestors(blk)
+	return !bytes.Contains(live, marker) &&
+		!bytes.Contains(live, framesElidedMarker) &&
+		!bytes.Contains(live, stackUnavailableMarker)
+}
+
+func isTaintedTagClearInStacks(allStacks []byte, tainterGID uint64, marker []byte) bool {
+	if !isCompleteAllStacksDump(allStacks) {
+		return false // fail closed if stack dump was truncated
+	}
+	if tainterGID != 0 {
+		blk, _, _, found := findGoroutineBlockByID(allStacks, tainterGID)
+		if !found {
+			return true // tainter goroutine has exited (or idle runtime system goroutine)
+		}
+		return isTaintedFrameAbsentFromBlock(blk, marker)
+	}
+	for rem := allStacks; len(rem) > 0; {
+		var blk []byte
+		blk, rem = nextGoroutineBlock(rem)
+		if !isTaintedFrameAbsentFromBlock(blk, marker) {
+			return false
+		}
+	}
+	return true
 }
 
 func captureAllGoroutineStacks() ([]byte, *[16384]byte) {
@@ -816,7 +1659,6 @@ func captureAllGoroutineStacks() ([]byte, *[16384]byte) {
 		return bufPtr[:n], bufPtr
 	}
 	allGoroutineStacksBufPool.Put(bufPtr)
-	const maxAllStacksSize = 16 << 20
 	for size := 32768; size <= maxAllStacksSize; size *= 2 {
 		buf := make([]byte, size)
 		n = runtime.Stack(buf, true)
@@ -842,6 +1684,7 @@ func nextGoroutineBlock(rem []byte) (blk, rest []byte) {
 			blk = rem
 			rest = nil
 		}
+		blk = trimGoroutineAncestors(blk)
 		if len(blk) > 0 {
 			return blk, rest
 		}
@@ -982,8 +1825,8 @@ func trimClosureOffset(fn []byte) []byte {
 func lastDotOutsideBrackets(s []byte) int {
 	brackDepth := 0
 	parenDepth := 0
-	for i := len(s) - 1; i >= 0; i-- {
-		switch s[i] {
+	for i, v := range slices.Backward(s) {
+		switch v {
 		case ']':
 			brackDepth++
 		case '[':
@@ -1146,6 +1989,14 @@ func isStdlibWaitGroupGoCreator(fn []byte) bool {
 	return bytes.Equal(trimClosureOffset(fn), []byte("sync.(*WaitGroup).Go"))
 }
 
+func isStdlibWaitGroupGoWrapper(fn []byte) bool {
+	return bytes.Equal(trimClosureOffset(fn), []byte("sync.(*WaitGroup).Go.func1"))
+}
+
+func blockMatchesCreatorOrOwner(blk, sym []byte) bool {
+	return containsCreatorCallFrame(blk, sym) || len(findClosureOwnerInStack(blk, sym)) > 0
+}
+
 func isInternalCallbackDispatchFrame(fn []byte) bool {
 	if !bytes.HasPrefix(fn, []byte("github.com/google/go-lru.")) {
 		return false
@@ -1159,28 +2010,204 @@ func isInternalCallbackDispatchFrame(fn []byte) bool {
 		bytes.Contains(fn, []byte("invokeFastPrimaryPressure"))
 }
 
-func isOnlyDirectCallbackEntryAboveHook(blk []byte, hookIdx int, currCreator []byte) bool {
-	creator := trimClosureOffset(currCreator)
-	if len(creator) == 0 || hookIdx <= 0 {
+type ancestorElidedOpts struct {
+	allowElidedHook     bool
+	matchCallbackSym    func([]byte) bool
+	fastHookMarker      []byte
+	fastMarkerAboveHook bool
+}
+
+func funcRawSymbolName(cb any) string {
+	if cb == nil {
+		return ""
+	}
+	v := reflect.ValueOf(cb)
+	if v.Kind() != reflect.Func || v.IsNil() {
+		return ""
+	}
+	pc := v.Pointer()
+	if pc == 0 {
+		return ""
+	}
+	fn := runtime.FuncForPC(pc)
+	if fn == nil {
+		return ""
+	}
+	return fn.Name()
+}
+
+func funcSymbolBytes(cb any) []byte {
+	name := strings.TrimSuffix(funcRawSymbolName(cb), "-fm")
+	if name == "" {
+		return nil
+	}
+	return []byte(name)
+}
+
+func stepReverseBracketDepth(b byte, brackDepth, parenDepth int) (int, int) {
+	switch b {
+	case ']':
+		return brackDepth + 1, parenDepth
+	case '[':
+		return max(0, brackDepth-1), parenDepth
+	case ')':
+		return brackDepth, parenDepth + 1
+	case '(':
+		return brackDepth, max(0, parenDepth-1)
+	}
+	return brackDepth, parenDepth
+}
+
+func trimAfterLastSlashOutsideBrackets(s []byte) []byte {
+	brackDepth := 0
+	parenDepth := 0
+	for i, v := range slices.Backward(s) {
+		if v == '/' && brackDepth == 0 && parenDepth == 0 {
+			return s[i+1:]
+		}
+		brackDepth, parenDepth = stepReverseBracketDepth(v, brackDepth, parenDepth)
+	}
+	return s
+}
+
+func hasDotAfterLastSlashOutsideBrackets(s []byte) bool {
+	return lastDotOutsideBrackets(trimAfterLastSlashOutsideBrackets(s)) > 0
+}
+
+func interfaceMethodValueName(base []byte) []byte {
+	dot := lastDotOutsideBrackets(base)
+	if dot <= 0 || dot+1 >= len(base) {
+		return nil
+	}
+	recv := base[:dot]
+	if recv[len(recv)-1] == ')' {
+		return nil
+	}
+	return base[dot+1:]
+}
+
+func matchesMethodSymbolName(sym, method []byte) bool {
+	if len(method) == 0 {
 		return false
 	}
-	rest := blk[:hookIdx]
-	var entryFn []byte
-	foundEntry := false
+	dot := lastDotOutsideBrackets(sym)
+	if dot <= 0 || dot+1 >= len(sym) {
+		return false
+	}
+	if !bytes.Equal(sym[dot+1:], method) {
+		return false
+	}
+	return hasDotAfterLastSlashOutsideBrackets(sym[:dot])
+}
+
+func matchesRegisteredCallbackFunc(sym []byte, cb any) bool {
+	sym = bytes.TrimSuffix(trimClosureOffset(sym), []byte("-fm"))
+	if len(sym) == 0 {
+		return false
+	}
+	rawName := funcRawSymbolName(cb)
+	if rawName == "" {
+		return false
+	}
+	base, isMethodVal := strings.CutSuffix(rawName, "-fm")
+	if sameFuncSymbolIgnoringTypeArgs(sym, []byte(base)) {
+		return true
+	}
+	if !isMethodVal {
+		return false
+	}
+	method := interfaceMethodValueName([]byte(base))
+	return len(method) > 0 && matchesMethodSymbolName(sym, method)
+}
+
+func (p *pressureState) matchesRegisteredEvictCallbackSym(sym []byte) bool {
+	sym = bytes.TrimSuffix(trimClosureOffset(sym), []byte("-fm"))
+	if len(sym) == 0 {
+		return false
+	}
+	return matchesRegisteredCallbackFunc(sym, p.options.OnEvictValue) ||
+		matchesRegisteredCallbackFunc(sym, p.options.OnEvictEntry)
+}
+
+func (p *pressureState) matchesRegisteredPressureFuncSym(sym []byte) bool {
+	sym = bytes.TrimSuffix(trimClosureOffset(sym), []byte("-fm"))
+	if len(sym) == 0 || p.options.PressureFunc == nil {
+		return false
+	}
+	return matchesRegisteredCallbackFunc(sym, p.options.PressureFunc)
+}
+
+func isMethodValueCallbackWrapper(fn []byte, matchCallbackSym func([]byte) bool) bool {
+	if matchCallbackSym == nil {
+		return false
+	}
+	base, ok := bytes.CutSuffix(trimClosureOffset(fn), []byte("-fm"))
+	return ok && len(base) > 0 && matchCallbackSym(base)
+}
+
+func isDirectCallbackEntrySym(sym, directEntry []byte, matchCallbackSym func([]byte) bool) bool {
+	if len(directEntry) == 0 {
+		return false
+	}
+	if isMethodValueCallbackWrapper(sym, matchCallbackSym) {
+		return true
+	}
+	trimmed := bytes.TrimSuffix(trimClosureOffset(sym), []byte("-fm"))
+	return len(trimmed) > 0 && sameFuncSymbolIgnoringTypeArgs(directEntry, trimmed)
+}
+
+func popDirectCallbackEntry(prefix []byte, matchCallbackSym func([]byte) bool) (trimmed, rest []byte, sawDispatch bool) {
+	rest = prefix
 	for range 8 {
+		var entryFn []byte
 		entryFn, rest = popBottomCallFrame(rest)
 		if len(entryFn) == 0 {
-			return false
+			return nil, nil, false
 		}
-		if !isInternalCallbackDispatchFrame(entryFn) {
-			foundEntry = true
-			break
+		if isInternalCallbackDispatchFrame(entryFn) || isMethodValueCallbackWrapper(entryFn, matchCallbackSym) {
+			sawDispatch = true
+			continue
 		}
+		trimmed = bytes.TrimSuffix(trimClosureOffset(entryFn), []byte("-fm"))
+		if len(trimmed) == 0 {
+			return nil, nil, false
+		}
+		return trimmed, rest, sawDispatch
 	}
-	if !foundEntry || !sameFuncSymbolIgnoringTypeArgs(trimClosureOffset(entryFn), creator) {
-		return false
+	return nil, nil, false
+}
+
+func directCallbackEntryAboveHook(blk []byte, hookIdx int, matchCallbackSym func([]byte) bool) []byte {
+	if hookIdx <= 0 {
+		return nil
 	}
-	return !containsCreatorCallFrame(rest, creator)
+	trimmed, rest, _ := popDirectCallbackEntry(blk[:hookIdx], matchCallbackSym)
+	if len(trimmed) == 0 || containsCreatorCallFrame(rest, trimmed) {
+		return nil
+	}
+	return trimmed
+}
+
+func directCallbackEntryAboveElidedSplit(blk []byte, elidedIdx int, matchCallbackSym func([]byte) bool) []byte {
+	if elidedIdx <= 0 {
+		return nil
+	}
+	trimmed, rest, sawDispatch := popDirectCallbackEntry(blk[:elidedIdx], matchCallbackSym)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if !sawDispatch && (matchCallbackSym == nil || !matchCallbackSym(trimmed)) {
+		return nil
+	}
+	if containsCreatorCallFrame(rest, trimmed) {
+		return nil
+	}
+	return trimmed
+}
+
+func isOnlyDirectCallbackEntryAboveElidedSplit(blk []byte, elidedIdx int, currCreator []byte, matchCallbackSym func([]byte) bool) bool {
+	directEntry := directCallbackEntryAboveElidedSplit(blk, elidedIdx, matchCallbackSym)
+	return isDirectCallbackEntrySym(currCreator, directEntry, matchCallbackSym)
 }
 
 func isClosureFuncName(fn []byte) bool {
@@ -1205,8 +2232,10 @@ func isWrapperEntryFrame(fn, currCreator []byte) bool {
 }
 
 func blockOwnsExitedChild(blk, currCreator, currChildStack []byte) bool {
+	blk = trimGoroutineAncestors(blk)
+	currChildStack = trimGoroutineAncestors(currChildStack)
 	if len(currCreator) > 0 && !isInternalLRUMethodFrame(currCreator) && !isStdlibWaitGroupGoCreator(currCreator) {
-		if containsCreatorCallFrame(blk, currCreator) || len(findClosureOwnerInStack(blk, currCreator)) > 0 {
+		if blockMatchesCreatorOrOwner(blk, currCreator) {
 			return true
 		}
 	}
@@ -1216,16 +2245,20 @@ func blockOwnsExitedChild(blk, currCreator, currChildStack []byte) bool {
 		return false
 	}
 	rest := currChildStack[:end]
-	for i := range 2 {
+	for checked := 0; checked < 2; {
 		var fn []byte
 		fn, rest = popBottomCallFrame(rest)
 		if len(fn) == 0 || isInternalLRUMethodFrame(fn) {
 			return false
 		}
-		if containsCreatorCallFrame(blk, fn) || len(findClosureOwnerInStack(blk, fn)) > 0 {
+		if isStdlibWaitGroupGoWrapper(fn) {
+			continue
+		}
+		if blockMatchesCreatorOrOwner(blk, fn) {
 			return true
 		}
-		if i == 0 && isWrapperEntryFrame(fn, currCreator) {
+		if checked == 0 && isWrapperEntryFrame(fn, currCreator) {
+			checked++
 			continue
 		}
 		return false
@@ -1306,7 +2339,8 @@ func (s *ancestorBridgeState) bridgeExited(allStacks, currCreator, currChildStac
 }
 
 func findAncestorCreatorAboveHook(allStacks, callerStack []byte, parentGID uint64, creatorFunc, hookName []byte, matchAncestor func(uint64) bool) (uint64, bool) {
-	return findAncestorCreatorAboveHookOpts(allStacks, callerStack, parentGID, creatorFunc, hookName, matchAncestor, nil)
+	gid, ok, _ := findAncestorCreatorAboveHookOpts(allStacks, callerStack, parentGID, creatorFunc, hookName, matchAncestor, nil, ancestorElidedOpts{allowElidedHook: true})
+	return gid, ok
 }
 
 func isRejectedAncestorGID(currGID uint64, rejectGID func(uint64) bool) bool {
@@ -1327,15 +2361,102 @@ func stepBridgeOrRejectedAncestor(bridge *ancestorBridgeState, missingCurr bool,
 	return handleRejectedAncestorGID(bridge, allStacks, matchAncestor, rejectGID)
 }
 
-func matchesTargetBlockAboveHook(blk, hookName []byte) bool {
-	hookIdx := bytes.LastIndex(blk, hookName)
-	return hookIdx >= 0 && hasCallFrameAboveHook(blk[:hookIdx])
+func resolveFastHookMarkerSplitIdx(blk, hookName, fastHookMarker []byte, fastMarkerAboveHook bool) (int, bool) {
+	if len(fastHookMarker) == 0 {
+		return -1, false
+	}
+	mIdx := bytes.Index(blk, fastHookMarker)
+	if mIdx <= 0 {
+		return -1, false
+	}
+	if !fastMarkerAboveHook {
+		searchStart := 0
+		if eIdx := bytes.LastIndex(blk[:mIdx], framesElidedMarker); eIdx >= 0 {
+			searchStart = eIdx + len(framesElidedMarker)
+		}
+		if rel := bytes.LastIndex(blk[searchStart:mIdx], hookName); rel >= 0 {
+			if idx := searchStart + rel; idx > 0 {
+				return idx, true
+			}
+		}
+		return -1, true
+	}
+	tail := blk[mIdx:]
+	if eIdx := bytes.Index(tail, framesElidedMarker); eIdx >= 0 {
+		tail = tail[:eIdx]
+	}
+	if rel := bytes.Index(tail, hookName); rel >= 0 {
+		return mIdx + rel, true
+	}
+	return mIdx, true
 }
 
-func findAncestorCreatorAboveHookOpts(allStacks, callerStack []byte, parentGID uint64, creatorFunc, hookName []byte, matchAncestor, rejectGID func(uint64) bool) (uint64, bool) {
-	if parentGID == 0 {
-		return 0, false
+func scanNestedHookSplitIdx(blk, hookName []byte, elidedOpts ancestorElidedOpts, firstIdx, lastIdx int) int {
+	if elidedOpts.matchCallbackSym == nil {
+		return lastIdx
 	}
+	matchedCount := 0
+	lastMatchedIdx := -1
+	for pos := firstIdx; pos >= 0 && pos <= lastIdx; {
+		trimmed, _, _ := popDirectCallbackEntry(blk[:pos], elidedOpts.matchCallbackSym)
+		if len(trimmed) > 0 && elidedOpts.matchCallbackSym(trimmed) {
+			matchedCount++
+			lastMatchedIdx = pos
+		}
+		nextStart := pos + len(hookName)
+		if nextStart > lastIdx {
+			break
+		}
+		rel := bytes.Index(blk[nextStart:], hookName)
+		if rel < 0 {
+			break
+		}
+		pos = nextStart + rel
+	}
+	if matchedCount > 0 {
+		return lastMatchedIdx
+	}
+	if !elidedOpts.allowElidedHook {
+		return -1
+	}
+	return lastIdx
+}
+
+func resolveHookSplitIdx(blk, hookName []byte, elidedOpts ancestorElidedOpts) int {
+	if len(hookName) == 0 {
+		return -1
+	}
+	if idx, decided := resolveFastHookMarkerSplitIdx(blk, hookName, elidedOpts.fastHookMarker, elidedOpts.fastMarkerAboveHook); decided {
+		return idx
+	}
+	firstIdx := bytes.Index(blk, hookName)
+	if firstIdx < 0 {
+		return -1
+	}
+	lastIdx := bytes.LastIndex(blk, hookName)
+	if firstIdx == lastIdx && (elidedOpts.allowElidedHook || elidedOpts.matchCallbackSym == nil) {
+		return lastIdx
+	}
+	return scanNestedHookSplitIdx(blk, hookName, elidedOpts, firstIdx, lastIdx)
+}
+
+func matchesTargetBlockAboveHookOpts(blk, hookName []byte, elidedOpts ancestorElidedOpts) bool {
+	blk = trimGoroutineAncestors(blk)
+	if hookIdx := resolveHookSplitIdx(blk, hookName, elidedOpts); hookIdx >= 0 {
+		return hasCallFrameAboveHook(blk[:hookIdx])
+	}
+	return elidedOpts.allowElidedHook && bytes.Contains(blk, framesElidedMarker)
+}
+
+func matchesTargetBlockAboveHook(blk, hookName []byte) bool {
+	return matchesTargetBlockAboveHookOpts(blk, hookName, ancestorElidedOpts{allowElidedHook: true})
+}
+
+func findAncestorCreatorAboveHookOpts(allStacks, callerStack []byte, parentGID uint64, creatorFunc, hookName []byte, matchAncestor, rejectGID func(uint64) bool, elidedOpts ancestorElidedOpts) (uint64, bool, bool) {
+	if parentGID == 0 {
+		return 0, false, false
+	}
+	callerStack = trimGoroutineAncestors(callerStack)
 	if len(allStacks) == 0 {
 		var bufPtr *[16384]byte
 		allStacks, bufPtr = captureAllGoroutineStacks()
@@ -1354,18 +2475,18 @@ func findAncestorCreatorAboveHookOpts(allStacks, callerStack []byte, parentGID u
 		if currGID == 0 || isRejectedAncestorGID(currGID, rejectGID) {
 			currGID, currCreator, currChildStack, ok = stepBridgeOrRejectedAncestor(&bridge, currGID == 0, allStacks, matchAncestor, rejectGID)
 			if !ok {
-				return 0, false
+				return 0, false, false
 			}
 			continue
 		}
 		blk, nextParentGID, nextCreator, foundBlock := findGoroutineBlockByID(allStacks, currGID)
 		if !foundBlock {
-			if gid, _, matched := matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStack, creatorFunc, callerStack, hookName, matchAncestor, rejectGID); matched {
-				return gid, true
+			if gid, _, matched := matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStack, creatorFunc, callerStack, hookName, matchAncestor, rejectGID, elidedOpts); matched {
+				return gid, true, true
 			}
 			currGID, currCreator, currChildStack, ok = bridge.bridgeExited(allStacks, currCreator, currChildStack, matchAncestor, rejectGID)
 			if !ok {
-				return 0, false
+				return 0, false, false
 			}
 			continue
 		}
@@ -1373,26 +2494,26 @@ func findAncestorCreatorAboveHookOpts(allStacks, callerStack []byte, parentGID u
 			currGID, currCreator, currChildStack = nextParentGID, nextCreator, blk
 			continue
 		}
-		if matchesTargetBlockAboveHook(blk, hookName) {
-			return currGID, true
+		if matchesTargetBlockAboveHookOpts(blk, hookName, elidedOpts) {
+			return currGID, true, bridge.bridgeCount > 0
 		}
 		currGID, currCreator, currChildStack, ok = bridge.backtrack(allStacks, matchAncestor, rejectGID)
 		if !ok {
-			return 0, false
+			return 0, false, false
 		}
 	}
-	gid, _, matched := matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStack, creatorFunc, callerStack, hookName, matchAncestor, rejectGID)
-	return gid, matched
+	gid, _, matched := matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStack, creatorFunc, callerStack, hookName, matchAncestor, rejectGID, elidedOpts)
+	return gid, matched, matched
 }
 
-func sectionOwnsSymbol(section, sym []byte) bool {
-	if len(sym) == 0 {
-		return false
+func belowHookForOwner(belowHook, belowOuterHook, directEntry, owner []byte) []byte {
+	if len(belowOuterHook) > 0 && len(directEntry) > 0 && sameFuncSymbolIgnoringTypeArgs(owner, directEntry) {
+		return belowOuterHook
 	}
-	return containsCreatorCallFrame(section, sym) || len(findClosureOwnerInStack(section, sym)) > 0
+	return belowHook
 }
 
-func aboveHookOwnsSymbol(blk, aboveHook, sym []byte) bool {
+func aboveHookOwnsSymbol(blk, aboveHook, belowOuterHook, directEntry, sym []byte) bool {
 	if len(sym) == 0 {
 		return false
 	}
@@ -1400,16 +2521,72 @@ func aboveHookOwnsSymbol(blk, aboveHook, sym []byte) bool {
 	if containsCreatorCallFrame(aboveHook, sym) && !containsCreatorCallFrame(belowHook, sym) {
 		return true
 	}
-	if owner := findClosureOwnerInStack(aboveHook, sym); len(owner) > 0 && !containsCreatorCallFrame(belowHook, owner) {
+	if owner := findClosureOwnerInStack(aboveHook, sym); len(owner) > 0 && !containsCreatorCallFrame(belowHookForOwner(belowHook, belowOuterHook, directEntry, owner), owner) {
 		return true
 	}
 	owner := findClosureOwnerInStack(blk, sym)
-	return len(owner) > 0 && !containsCreatorCallFrame(belowHook, owner) && hasClosureOwnedBy(aboveHook, blk, owner)
+	return len(owner) > 0 && !containsCreatorCallFrame(belowHookForOwner(belowHook, belowOuterHook, directEntry, owner), owner) && hasClosureOwnedBy(aboveHook, blk, owner)
 }
 
-func aboveHookOwnsExitedChild(blk []byte, hookIdx int, currCreator, childStack []byte) bool {
+func deepestClosureMatchLen(blk, sym []byte) int {
+	sym = trimClosureOffset(sym)
+	if len(sym) == 0 {
+		return 0
+	}
+	if containsCreatorCallFrame(blk, sym) {
+		return len(sym)
+	}
+	if owner := findClosureOwnerInStack(blk, sym); len(owner) > 0 {
+		return len(owner)
+	}
+	return 0
+}
+
+func maxLiveRejectedClosureMatchLen(allStacks, sym []byte, rejectGID func(uint64) bool) int {
+	if len(sym) == 0 || rejectGID == nil {
+		return 0
+	}
+	best := 0
+	for rem := allStacks; len(rem) > 0; {
+		var blk []byte
+		blk, rem = nextGoroutineBlock(rem)
+		gid, _ := parseStackGoroutineAndParentID(blk)
+		if gid != 0 && rejectGID(gid) {
+			if d := deepestClosureMatchLen(trimGoroutineAncestors(blk), sym); d > best {
+				best = d
+			}
+		}
+	}
+	return best
+}
+
+func aboveHookOwnsSymbolWithReject(allStacks, blk, aboveHook, belowOuterHook, directEntry, sym []byte, rejectGID func(uint64) bool) bool {
+	if !aboveHookOwnsSymbol(blk, aboveHook, belowOuterHook, directEntry, sym) {
+		return false
+	}
+	if rejectGID == nil {
+		return true
+	}
+	rejectedDepth := maxLiveRejectedClosureMatchLen(allStacks, sym, rejectGID)
+	return rejectedDepth == 0 || deepestClosureMatchLen(aboveHook, sym) >= rejectedDepth
+}
+
+func isStoppedChildBottomFrame(fn, directEntry []byte, matchCallbackSym func([]byte) bool) bool {
+	return len(fn) == 0 || isInternalLRUMethodFrame(fn) || isDirectCallbackEntrySym(fn, directEntry, matchCallbackSym)
+}
+
+func aboveHookOwnsExitedChildWithReject(allStacks, blk []byte, hookIdx int, belowOuterHook, currCreator, childStack []byte, rejectGID func(uint64) bool, directEntry []byte, matchCallbackSym func([]byte) bool) bool {
+	if isDirectCallbackEntrySym(currCreator, directEntry, matchCallbackSym) {
+		return false
+	}
+	blk = trimGoroutineAncestors(blk)
+	if hookIdx <= 0 || hookIdx > len(blk) {
+		return false
+	}
+	childStack = trimGoroutineAncestors(childStack)
 	aboveHook := blk[:hookIdx]
-	if !isInternalLRUMethodFrame(currCreator) && !isStdlibWaitGroupGoCreator(currCreator) && aboveHookOwnsSymbol(blk, aboveHook, currCreator) {
+	if !isInternalLRUMethodFrame(currCreator) && !isStdlibWaitGroupGoCreator(currCreator) &&
+		aboveHookOwnsSymbolWithReject(allStacks, blk, aboveHook, belowOuterHook, directEntry, currCreator, rejectGID) {
 		return true
 	}
 	end := bytes.LastIndex(childStack, []byte("\ncreated by "))
@@ -1421,37 +2598,56 @@ func aboveHookOwnsExitedChild(blk []byte, hookIdx int, currCreator, childStack [
 	for range maxBottomFrames {
 		var fn []byte
 		fn, rest = popBottomCallFrame(rest)
-		if len(fn) == 0 || isInternalLRUMethodFrame(fn) {
+		if isStoppedChildBottomFrame(fn, directEntry, matchCallbackSym) {
 			return false
 		}
-		if bytes.Equal(fn, []byte("sync.(*WaitGroup).Go.func1")) {
+		if isStdlibWaitGroupGoWrapper(fn) {
 			continue
 		}
-		if aboveHookOwnsSymbol(blk, aboveHook, fn) {
+		if aboveHookOwnsSymbolWithReject(allStacks, blk, aboveHook, belowOuterHook, directEntry, fn, rejectGID) {
 			return true
 		}
 	}
 	return false
 }
 
-func hasLiveRejectedCreatorInAllStacks(allStacks, creatorFunc []byte, rejectGID func(uint64) bool) bool {
-	if len(creatorFunc) == 0 || rejectGID == nil {
-		return false
-	}
-	for rem := allStacks; len(rem) > 0; {
-		var blk []byte
-		blk, rem = nextGoroutineBlock(rem)
-		gid, _ := parseStackGoroutineAndParentID(blk)
-		if gid != 0 && rejectGID(gid) && containsCreatorCallFrame(blk, creatorFunc) {
-			return true
-		}
-	}
-	return false
+func aboveHookOwnsExitedChild(blk []byte, hookIdx int, currCreator, childStack []byte) bool {
+	return aboveHookOwnsExitedChildWithReject(nil, blk, hookIdx, nil, currCreator, childStack, nil, nil, nil)
 }
 
-func matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStack, callerCreator, callerStack, hookName []byte, matchAncestor, rejectGID func(uint64) bool) (uint64, []byte, bool) {
+func findElidedLineStart(blk []byte) int {
+	idx := bytes.Index(blk, framesElidedMarker)
+	if idx <= 0 {
+		return -1
+	}
+	nl := bytes.LastIndexByte(blk[:idx], '\n')
+	if nl <= 0 {
+		return -1
+	}
+	return nl
+}
+
+func resolvePostHookSplitAndDirectEntry(blk, hookName []byte, elidedOpts ancestorElidedOpts) (splitIdx int, directEntry, belowOuterHook []byte, ok bool) {
+	if splitIdx = resolveHookSplitIdx(blk, hookName, elidedOpts); splitIdx > 0 {
+		if lastHookIdx := bytes.LastIndex(blk, hookName); lastHookIdx > splitIdx {
+			belowOuterHook = blk[lastHookIdx:]
+		}
+		return splitIdx, directCallbackEntryAboveHook(blk, splitIdx, elidedOpts.matchCallbackSym), belowOuterHook, true
+	}
+	if !elidedOpts.allowElidedHook {
+		return 0, nil, nil, false
+	}
+	splitIdx = findElidedLineStart(blk)
+	if splitIdx <= 0 {
+		return 0, nil, nil, false
+	}
+	return splitIdx, directCallbackEntryAboveElidedSplit(blk, splitIdx, elidedOpts.matchCallbackSym), nil, true
+}
+
+func matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStack, callerCreator, callerStack, hookName []byte, matchAncestor, rejectGID func(uint64) bool, elidedOpts ancestorElidedOpts) (uint64, []byte, bool) {
+	currChildStack = trimGoroutineAncestors(currChildStack)
+	callerStack = trimGoroutineAncestors(callerStack)
 	hasDistinctCaller := len(callerStack) > 0 && (len(currChildStack) == 0 || &callerStack[0] != &currChildStack[0])
-	rejectedCreatorLive := hasLiveRejectedCreatorInAllStacks(allStacks, currCreator, rejectGID)
 	for rem := allStacks; len(rem) > 0; {
 		var blk []byte
 		blk, rem = nextGoroutineBlock(rem)
@@ -1459,14 +2655,13 @@ func matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStac
 		if gid == 0 || !matchAncestor(gid) {
 			continue
 		}
-		hookIdx := bytes.LastIndex(blk, hookName)
-		if hookIdx <= 0 || isOnlyDirectCallbackEntryAboveHook(blk, hookIdx, currCreator) {
+		blk = trimGoroutineAncestors(blk)
+		splitIdx, directEntry, belowOuterHook, ok := resolvePostHookSplitAndDirectEntry(blk, hookName, elidedOpts)
+		if !ok {
 			continue
 		}
-		if rejectedCreatorLive && !containsCreatorCallFrame(blk[:hookIdx], currCreator) {
-			continue
-		}
-		if aboveHookOwnsExitedChild(blk, hookIdx, currCreator, currChildStack) || (hasDistinctCaller && aboveHookOwnsExitedChild(blk, hookIdx, callerCreator, callerStack)) {
+		if aboveHookOwnsExitedChildWithReject(allStacks, blk, splitIdx, belowOuterHook, currCreator, currChildStack, rejectGID, directEntry, elidedOpts.matchCallbackSym) ||
+			(hasDistinctCaller && aboveHookOwnsExitedChildWithReject(allStacks, blk, splitIdx, belowOuterHook, callerCreator, callerStack, rejectGID, directEntry, elidedOpts.matchCallbackSym)) {
 			return gid, blk, true
 		}
 	}
@@ -1474,19 +2669,24 @@ func matchAncestorFallbackForExactPostHook(allStacks, currCreator, currChildStac
 }
 
 const (
-	numPressureHookTags = 8
-	evictHoldActiveBit  = uint64(1)
-	evictHoldFastTagBit = uint64(2)
-	evictHoldTagShift   = 2
-	evictHoldTagMask    = uint64(numPressureHookTags - 1)
-	evictHoldIdxShift   = 5
+	numPressureHookTags   = 8
+	fastPrimaryTagTainted = uint64(1)
+	evictHoldActiveBit    = uint64(1)
+	evictHoldFastTagBit   = uint64(2)
+	evictHoldTagShift     = 2
+	evictHoldTagMask      = uint64(numPressureHookTags - 1)
+	evictHoldIdxShift     = 5
 )
 
 var (
-	nextPressureHookID  atomic.Uint64
-	fastPrimaryTagOwner [numPressureHookTags]atomic.Uint64
-	fastEvictTagLeaseMu sync.Mutex
-	fastEvictTagOwners  [numPressureHookTags]weak.Pointer[pressureState]
+	nextPressureHookID     atomic.Uint64
+	fastPrimaryTagOwner    [numPressureHookTags]atomic.Uint64
+	fastPrimaryReclaimMu   sync.Mutex // pure leaf mutex; never acquires any other lock
+	fastPrimaryTaintedGIDs [numPressureHookTags]uint64
+	fastEvictTagLeaseMu    sync.Mutex
+	fastEvictTagOwners     [numPressureHookTags]weak.Pointer[pressureState]
+	fastEvictTaintedMask   uint8
+	fastEvictTaintedGIDs   [numPressureHookTags]uint64
 
 	fastPrimarySamplerMarkers = [numPressureHookTags][]byte{
 		[]byte("invokeFastPrimaryPressure0("),
@@ -1510,17 +2710,54 @@ var (
 		[]byte("invokeFastEvictCallbacks7("),
 	}
 
-	fastEvictFuncSuffixes = [numPressureHookTags]string{
-		".invokeFastEvictCallbacks0",
-		".invokeFastEvictCallbacks1",
-		".invokeFastEvictCallbacks2",
-		".invokeFastEvictCallbacks3",
-		".invokeFastEvictCallbacks4",
-		".invokeFastEvictCallbacks5",
-		".invokeFastEvictCallbacks6",
-		".invokeFastEvictCallbacks7",
+	fastPrimarySamplerFuncSuffixes = [numPressureHookTags]string{
+		"(*pressureState).invokeFastPrimaryPressure0",
+		"(*pressureState).invokeFastPrimaryPressure1",
+		"(*pressureState).invokeFastPrimaryPressure2",
+		"(*pressureState).invokeFastPrimaryPressure3",
+		"(*pressureState).invokeFastPrimaryPressure4",
+		"(*pressureState).invokeFastPrimaryPressure5",
+		"(*pressureState).invokeFastPrimaryPressure6",
+		"(*pressureState).invokeFastPrimaryPressure7",
+	}
+
+	fastEvictCallbackFuncSuffixes = [numPressureHookTags]string{
+		").invokeFastEvictCallbacks0",
+		").invokeFastEvictCallbacks1",
+		").invokeFastEvictCallbacks2",
+		").invokeFastEvictCallbacks3",
+		").invokeFastEvictCallbacks4",
+		").invokeFastEvictCallbacks5",
+		").invokeFastEvictCallbacks6",
+		").invokeFastEvictCallbacks7",
 	}
 )
+
+func currentStackHasFastEvictTag(stack []byte, tag uint32) bool {
+	if bytes.Contains(stack, fastEvictCallbackMarkers[tag]) {
+		return true
+	}
+	if !bytes.Contains(stack, framesElidedMarker) {
+		return false
+	}
+	suffix := fastEvictCallbackFuncSuffixes[tag]
+	return currentGoroutineHasFrame(func(fn string) bool {
+		return strings.Contains(fn, "(*evictCallbackQueue[") && strings.HasSuffix(fn, suffix)
+	})
+}
+
+func currentStackHasFastPrimaryTag(stack []byte, tag uint32) bool {
+	if bytes.Contains(stack, fastPrimarySamplerMarkers[tag]) {
+		return true
+	}
+	if !bytes.Contains(stack, framesElidedMarker) {
+		return false
+	}
+	suffix := fastPrimarySamplerFuncSuffixes[tag]
+	return currentGoroutineHasFrame(func(fn string) bool {
+		return strings.HasSuffix(fn, suffix)
+	})
+}
 
 var (
 	byteStrings       [256]string
@@ -1753,66 +2990,70 @@ type pressureState struct {
 	arenaHashFallbacks      atomic.Uint64
 	lastSampledPressureBits atomic.Uint64
 
-	pressureWriteMu            sync.Mutex
-	hookIDVal                  atomic.Uint64
-	primaryTagHint             atomic.Uint32
-	evictTagHint               atomic.Uint32
-	samplingPressure           atomic.Bool
-	samplingActive             atomic.Bool
-	samplingContended          atomic.Bool
-	fallbackSampling           atomic.Bool
-	pressureInitialized        atomic.Bool
-	pressureNeedsRefresh       atomic.Bool
-	anyShardReentrantReclaim   atomic.Bool
-	reentrantReclaimCount      atomic.Int32
-	overflowSamplingCount      atomic.Int32
-	activeSnapSamplers         atomic.Int32
-	samplingGID                atomic.Uint64
-	samplingParentGID          atomic.Uint64
-	fallbackGID                atomic.Uint64
-	fallbackParentGID          atomic.Uint64
-	lastReentrantGID           atomic.Uint64
-	nonDescendantParentGID     atomic.Uint64
-	nonDescendantSeq           atomic.Uint64
-	samplingReentrantReclaim   atomic.Bool
-	fallbackReentrantReclaim   atomic.Bool
-	overflowSamplingGIDs       sync.Map
-	reentrantReclaimGIDs       sync.Map
-	pressureInvokeSeq          atomic.Uint64
-	lastSampledSeq             atomic.Uint64
-	reclaimEpoch               atomic.Uint64
-	externalReclaimEpoch       atomic.Uint64
-	evictCallbackMu            sync.Mutex
-	evictCallbackGID           atomic.Uint64
-	evictCallbackParentGID     atomic.Uint64
-	evictCallbackActive        atomic.Bool
-	evictCallbackContended     atomic.Bool
-	evictPendingEnqueues       atomic.Int32
-	evictCallbackResolveMu     sync.Mutex
-	pendingEvictCallbacks      []func()
-	samplingResolveMu          sync.Mutex
-	primaryFastSlot            *atomic.Uint64
-	primaryFastIdle            uint64
-	primaryFastTag             uint32
-	primaryGCreatedSample      [1]metrics.Sample
-	evictCurHoldIdx            uint64
-	evictFastTag               uint32
-	evictFastOwned             bool
-	evictCallbackEverContended atomic.Bool
-	evictLabelTampered         atomic.Bool
-	evictExactSnap             atomic.Bool
-	evictHasActiveRingTag      atomic.Bool
-	evictFastMode              atomic.Bool
-	evictHeldTagAddr           uintptr
-	evictHoldSeq               atomic.Uint64
-	evictStartSnapSeq          atomic.Uint64
-	evictRingEpochGCreated     uint64
-	evictLabelRing             atomic.Pointer[[evictLabelRingSize]unsafe.Pointer]
-	evictNonDescendantParent   atomic.Uint64
-	evictNonDescendantHolder   atomic.Uint64
-	evictSlowWaiters           atomic.Int32
-	belowTier1Epoch            atomic.Uint64
-	belowTier2Epoch            atomic.Uint64
+	pressureWriteMu               sync.Mutex
+	hookIDVal                     atomic.Uint64
+	primaryTagHint                atomic.Uint32
+	evictTagHint                  atomic.Uint32
+	samplingPressure              atomic.Bool
+	samplingActive                atomic.Bool
+	samplingContended             atomic.Bool
+	fallbackSampling              atomic.Bool
+	pressureInitialized           atomic.Bool
+	pressureNeedsRefresh          atomic.Bool
+	anyShardReentrantReclaim      atomic.Bool
+	reentrantReclaimCount         atomic.Int32
+	overflowSamplingCount         atomic.Int32
+	activeSnapSamplers            atomic.Int32
+	activeSamplerWalkers          atomic.Int64
+	samplingGID                   atomic.Uint64
+	samplingParentGID             atomic.Uint64
+	fallbackGID                   atomic.Uint64
+	fallbackParentGID             atomic.Uint64
+	primarySampleSeq              atomic.Uint64
+	fallbackSampleSeq             atomic.Uint64
+	overflowSampleSeq             atomic.Uint64
+	nonDescendantParentGID        atomic.Uint64
+	nonDescendantSeq              atomic.Uint64
+	samplingReentrantReclaimCount atomic.Uint64
+	fallbackReentrantReclaimCount atomic.Uint64
+	fallbackReentrantReclaim      atomic.Bool
+	overflowSamplingGIDs          sync.Map
+	reentrantReclaimGIDs          sync.Map
+	pressureInvokeSeq             atomic.Uint64
+	lastSampledSeq                atomic.Uint64
+	reclaimEpoch                  atomic.Uint64
+	externalReclaimEpoch          atomic.Uint64
+	evictCallbackMu               sync.Mutex
+	evictCallbackGID              atomic.Uint64
+	evictCallbackParentGID        atomic.Uint64
+	evictCallbackActive           atomic.Bool
+	evictCallbackContended        atomic.Bool
+	evictPendingEnqueues          atomic.Int32
+	evictCallbackResolveMu        sync.Mutex
+	pendingEvictCallbacks         []func()
+	samplingResolveMu             sync.Mutex
+	primaryFastSlot               *atomic.Uint64
+	primaryFastIdle               uint64
+	primaryFastTag                uint32
+	primaryGCreatedSample         [1]metrics.Sample
+	evictCurHoldIdx               uint64
+	evictFastTag                  uint32
+	evictFastOwned                bool
+	evictCallbackEverContended    atomic.Bool
+	evictLabelTampered            atomic.Bool
+	evictExactSnap                atomic.Bool
+	evictHasActiveRingTag         atomic.Bool
+	evictFastMode                 atomic.Bool
+	evictHeldTagAddr              uintptr
+	evictHoldSeq                  atomic.Uint64
+	evictStartSnapSeq             atomic.Uint64
+	evictRingEpochGCreated        uint64
+	evictLabelRing                atomic.Pointer[[evictLabelRingSize]unsafe.Pointer]
+	evictNonDescendantParent      atomic.Uint64
+	evictNonDescendantHolder      atomic.Uint64
+	evictSlowWaiters              atomic.Int32
+	belowTier1Epoch               atomic.Uint64
+	belowTier2Epoch               atomic.Uint64
 
 	// Coordinator seqlock-published pressure sample fields (mutated under coord.pressureWriteMu,
 	// read lock-free via cachedPublishSeq seqlock).
@@ -1838,35 +3079,59 @@ type pressureState struct {
 	cachedAppliedPressure   float64
 	windowSampleDue         atomic.Bool
 
-	lastSampledEpoch          uint64
-	childShards               []*pressureState
-	exitedSamplerSeq          atomic.Uint64
-	exitedSamplerGIDs         [64]atomic.Uint64
-	panickedSamplerEpoch      atomic.Uint64
-	panickedRootSeq           atomic.Uint64
-	panickedDescendantSeq     atomic.Uint64
-	primaryStartPanicEpoch    atomic.Uint64
-	fallbackStartPanicEpoch   atomic.Uint64
-	primaryStartSnapSeq       atomic.Uint64
-	fallbackStartSnapSeq      atomic.Uint64
-	preHookSnapSeq            atomic.Uint64
-	lastObservedGCreated      atomic.Uint64
-	preHookMu                 sync.Mutex
-	preHookPruning            atomic.Bool
-	preHookLiveGIDs           map[uint64]uint64
-	hasPanickedEntries        atomic.Bool
-	panickedMu                sync.Mutex
-	panickedRootMap           map[uint64]uint64
-	panickedDescMap           map[uint64]uint64
-	prevEvictLabelRing        atomic.Pointer[[evictLabelRingSize]unsafe.Pointer]
-	evictConfirmedChildGID    atomic.Uint64
-	evictConfirmedChildHold   atomic.Uint64
-	evictGCreatedSample       [1]metrics.Sample
-	evictSnapGCreated         uint64
-	primarySnapGoidSum        uint64
-	evictGoidSnap             goidFastSnap
-	evictProbedUnlabeledHolds uint32
-	evictSnapStale            bool
+	lastSampledEpoch            uint64
+	childShards                 []*pressureState
+	exitedSamplerSeq            atomic.Uint64
+	hasExitedSamplers           atomic.Bool
+	panickedSamplerEpoch        atomic.Uint64
+	panickedRootSeq             atomic.Uint64
+	panickedDescendantSeq       atomic.Uint64
+	primaryStartPanicEpoch      atomic.Uint64
+	fallbackStartPanicEpoch     atomic.Uint64
+	primaryStartSnapSeq         atomic.Uint64
+	fallbackStartSnapSeq        atomic.Uint64
+	preHookSnapSeq              atomic.Uint64
+	lastObservedGCreated        atomic.Uint64
+	preHookMu                   sync.Mutex
+	preHookPruning              atomic.Bool
+	preHookSnapWaiters          atomic.Int32
+	preHookLiveGIDs             map[uint64]uint64
+	hasPanickedEntries          atomic.Bool
+	panickedMu                  sync.Mutex
+	panickedRootMap             map[uint64]panickedMapEntry
+	panickedDescMap             map[uint64]panickedMapEntry
+	exitedSamplers              map[uint64]uint64
+	exitedSamplerPruneThreshold int
+	prevEvictLabelRing          atomic.Pointer[[evictLabelRingSize]unsafe.Pointer]
+	evictConfirmedChildGID      atomic.Uint64
+	evictConfirmedChildHold     atomic.Uint64
+	evictGCreatedSample         [1]metrics.Sample
+	evictSnapGCreated           uint64
+	primaryGoidSnap             goidFastSnap
+	evictGoidSnap               goidFastSnap
+	evictProbedUnlabeledHolds   uint32
+	evictSnapStale              bool
+	evictRestoreLabel           unsafe.Pointer
+	coordIDVal                  atomic.Uint64
+	primarySlotTag              atomic.Uintptr
+	fallbackSlotTag             atomic.Uintptr
+	primaryStartExitedSeq       atomic.Uint64
+	fallbackStartExitedSeq      atomic.Uint64
+	primaryReusableTag          unsafe.Pointer
+	fallbackReusableTag         unsafe.Pointer
+	primarySnapGCreated         uint64
+	fallbackSnapGCreated        uint64
+	fallbackGCreatedSample      [1]metrics.Sample
+	evictFastHolderGID          atomic.Uint64
+	evictFastHolderParentGID    atomic.Uint64
+	evictFastHolderGIDVal       uint64
+	primaryFastSamplerGID       atomic.Uint64
+	primaryFastSamplerParentGID atomic.Uint64
+	primaryFastSamplerGIDVal    uint64
+	evictCallbackPhaseSeq       atomic.Uint64
+	primaryInHookSeq            atomic.Uint64
+	fallbackInHookSeq           atomic.Uint64
+	evictFastOutsideHook        atomic.Bool
 }
 
 func (p *pressureState) pressureStatePtr() *pressureState {
@@ -1955,6 +3220,17 @@ func (p *pressureState) hookID() uint64 {
 	return p.hookIDVal.Load()
 }
 
+func (p *pressureState) coordID() uint64 {
+	if id := p.coordIDVal.Load(); id != 0 {
+		return id
+	}
+	id := nextCoordID.Add(1)
+	if p.coordIDVal.CompareAndSwap(0, id) {
+		return id
+	}
+	return p.coordIDVal.Load()
+}
+
 func (p *pressureState) primaryTag(id uint64) uint32 {
 	return (uint32(id-1) + p.primaryTagHint.Load()) & (numPressureHookTags - 1)
 }
@@ -1981,6 +3257,62 @@ func (p *pressureState) cacheFastPrimarySlot(id uint64, base, tag uint32, idleSt
 	return tag, true
 }
 
+func (p *pressureState) tryClaimFreeFastPrimaryTag(id uint64, base uint32, idleState, activeState uint64) (tag uint32, claimed, sawTainted bool) {
+	for offset := range uint32(numPressureHookTags) {
+		t := (base + offset) & (numPressureHookTags - 1)
+		cur := fastPrimaryTagOwner[t].Load()
+		if cur == fastPrimaryTagTainted {
+			sawTainted = true
+			continue
+		}
+		if (cur == 0 || cur == idleState) && fastPrimaryTagOwner[t].CompareAndSwap(cur, activeState) {
+			t, _ = p.cacheFastPrimarySlot(id, base, t, idleState)
+			return t, true, false
+		}
+	}
+	return 0, false, sawTainted
+}
+
+func (p *pressureState) tryStealIdleFastPrimaryTag(id uint64, base uint32, idleState, activeState uint64) (uint32, bool) {
+	for offset := range uint32(numPressureHookTags) {
+		t := (base + offset) & (numPressureHookTags - 1)
+		cur := fastPrimaryTagOwner[t].Load()
+		if cur&1 == 0 && fastPrimaryTagOwner[t].CompareAndSwap(cur, activeState) {
+			return p.cacheFastPrimarySlot(id, base, t, idleState)
+		}
+	}
+	return 0, false
+}
+
+func reclaimTaintedFastPrimaryTags() bool {
+	fastPrimaryReclaimMu.Lock()
+	defer fastPrimaryReclaimMu.Unlock()
+	var taintedMask uint8
+	for tag := range uint32(numPressureHookTags) {
+		if fastPrimaryTagOwner[tag].Load() == fastPrimaryTagTainted {
+			taintedMask |= uint8(1) << tag
+		}
+	}
+	if taintedMask == 0 {
+		return false
+	}
+	allStacks, bufPtr := captureAllGoroutineStacks()
+	reclaimed := false
+	for tag := range uint32(numPressureHookTags) {
+		if (taintedMask & (uint8(1) << tag)) == 0 {
+			continue
+		}
+		if isTaintedTagClearInStacks(allStacks, fastPrimaryTaintedGIDs[tag], fastPrimarySamplerMarkers[tag]) {
+			fastPrimaryTaintedGIDs[tag] = 0
+			if fastPrimaryTagOwner[tag].CompareAndSwap(fastPrimaryTagTainted, 0) {
+				reclaimed = true
+			}
+		}
+	}
+	releaseAllGoroutineStacks(bufPtr)
+	return reclaimed
+}
+
 func (p *pressureState) claimFastPrimaryTagSlow() (uint32, bool) {
 	id := p.hookIDVal.Load()
 	if id == 0 {
@@ -1989,21 +3321,16 @@ func (p *pressureState) claimFastPrimaryTagSlow() (uint32, bool) {
 	base := p.primaryTag(id)
 	idleState := id << 1
 	activeState := idleState | 1
-	for offset := range uint32(numPressureHookTags) {
-		tag := (base + offset) & (numPressureHookTags - 1)
-		cur := fastPrimaryTagOwner[tag].Load()
-		if (cur == 0 || cur == idleState) && fastPrimaryTagOwner[tag].CompareAndSwap(cur, activeState) {
-			return p.cacheFastPrimarySlot(id, base, tag, idleState)
+	tag, claimed, sawTainted := p.tryClaimFreeFastPrimaryTag(id, base, idleState, activeState)
+	if claimed {
+		return tag, true
+	}
+	if sawTainted && reclaimTaintedFastPrimaryTags() {
+		if tag, claimed, _ = p.tryClaimFreeFastPrimaryTag(id, base, idleState, activeState); claimed {
+			return tag, true
 		}
 	}
-	for offset := range uint32(numPressureHookTags) {
-		tag := (base + offset) & (numPressureHookTags - 1)
-		cur := fastPrimaryTagOwner[tag].Load()
-		if cur&1 == 0 && fastPrimaryTagOwner[tag].CompareAndSwap(cur, activeState) {
-			return p.cacheFastPrimarySlot(id, base, tag, idleState)
-		}
-	}
-	return 0, false
+	return p.tryStealIdleFastPrimaryTag(id, base, idleState, activeState)
 }
 
 func (p *pressureState) clearActiveFastPrimaryTag() {
@@ -2020,6 +3347,36 @@ func (p *pressureState) clearActiveFastPrimaryTag() {
 			}
 		}
 	}
+}
+
+func (p *pressureState) taintActiveFastPrimaryTag(tainterGID uint64) {
+	if tainterGID == 0 {
+		stack, bufPtr := captureCurrentGoroutineStack()
+		tainterGID, _ = parseStackGoroutineAndParentID(stack)
+		releaseCurrentGoroutineStack(bufPtr)
+	}
+	fastPrimaryReclaimMu.Lock()
+	if slot := p.primaryFastSlot; slot != nil {
+		tag := p.primaryFastTag
+		if slot.CompareAndSwap(p.primaryFastIdle|1, fastPrimaryTagTainted) {
+			fastPrimaryTaintedGIDs[tag] = tainterGID
+		}
+		p.primaryFastSlot = nil
+		p.primaryFastIdle = 0
+		p.primaryFastTag = 0
+		fastPrimaryReclaimMu.Unlock()
+		return
+	}
+	if id := p.hookIDVal.Load(); id != 0 {
+		activeState := (id << 1) | 1
+		for tag := range uint32(numPressureHookTags) {
+			if fastPrimaryTagOwner[tag].CompareAndSwap(activeState, fastPrimaryTagTainted) {
+				fastPrimaryTaintedGIDs[tag] = tainterGID
+				break
+			}
+		}
+	}
+	fastPrimaryReclaimMu.Unlock()
 }
 
 func (p *pressureState) activeFastPrimaryTag() (uint32, bool) {
@@ -2040,7 +3397,7 @@ func (p *pressureState) activeFastPrimaryTag() (uint32, bool) {
 	return 0, false
 }
 
-func (p *pressureState) matchCandidatePrimarySamplerGID(allStacks []byte) uint64 {
+func (p *pressureState) matchCandidatePrimarySamplerGID(allStacks []byte, expectedSeq uint64) uint64 {
 	tag, ok := p.activeFastPrimaryTag()
 	if !ok {
 		return 0
@@ -2056,7 +3413,7 @@ func (p *pressureState) matchCandidatePrimarySamplerGID(allStacks []byte) uint64
 		if gid == 0 || gid == p.fallbackGID.Load() || p.hasOverflowSamplingGID(gid) {
 			continue
 		}
-		if p.samplingActive.Load() {
+		if p.samplingActive.Load() && p.primarySampleSeq.Load() == expectedSeq {
 			p.samplingParentGID.Store(parentGID)
 			p.samplingGID.Store(gid)
 			return gid
@@ -2065,7 +3422,7 @@ func (p *pressureState) matchCandidatePrimarySamplerGID(allStacks []byte) uint64
 	return 0
 }
 
-func (p *pressureState) resolvePrimaryFromAllStacksLocked() (uint64, []byte, *[16384]byte) {
+func (p *pressureState) resolvePrimaryFromAllStacksLocked() (uint64, samplerStacksCache) {
 	p.samplingResolveMu.Lock()
 	defer p.samplingResolveMu.Unlock()
 	p.samplingContended.Store(true)
@@ -2073,24 +3430,42 @@ func (p *pressureState) resolvePrimaryFromAllStacksLocked() (uint64, []byte, *[1
 		if p.samplingGID.Load() == 0 {
 			p.samplingContended.Store(false)
 		}
-		return 0, nil, nil
+		return 0, samplerStacksCache{}
 	}
 	if sGID := p.samplingGID.Load(); sGID != 0 {
-		return sGID, nil, nil
+		return sGID, samplerStacksCache{}
 	}
-	allStacks, bufPtr := captureAllGoroutineStacks()
-	if gid := p.matchCandidatePrimarySamplerGID(allStacks); gid != 0 {
-		return gid, allStacks, bufPtr
+	primarySeq := p.primarySampleSeq.Load()
+	if primarySeq&1 == 0 {
+		return 0, samplerStacksCache{}
 	}
-	return p.samplingGID.Load(), allStacks, bufPtr
+	if fastGID := p.primaryFastSamplerGID.Load(); fastGID != 0 {
+		fastParent := p.primaryFastSamplerParentGID.Load()
+		if p.samplingActive.Load() && p.primarySampleSeq.Load() == primarySeq {
+			p.samplingParentGID.Store(fastParent)
+			p.samplingGID.Store(fastGID)
+			return fastGID, samplerStacksCache{}
+		}
+		return p.samplingGID.Load(), samplerStacksCache{}
+	}
+	var stacks samplerStacksCache
+	stacks.captureWithInHook(p, samplerSlotSnap{slot: samplerSlotPrimary}, true)
+	if stacks.primarySeq&1 == 0 {
+		stacks.release()
+		return 0, samplerStacksCache{}
+	}
+	if gid := p.matchCandidatePrimarySamplerGID(stacks.allStacks, stacks.primarySeq); gid != 0 {
+		return gid, stacks
+	}
+	return p.samplingGID.Load(), stacks
 }
 
-func (p *pressureState) inspectCurrentAndResolvePrimary() (gid, parentGID uint64, creatorFunc, callerStack []byte, callerBufPtr *[4096]byte, allStacks []byte, allBufPtr *[16384]byte) {
+func (p *pressureState) inspectCurrentAndResolvePrimary() (gid, parentGID uint64, creatorFunc, callerStack []byte, callerBufPtr *[4096]byte, stacks samplerStacksCache) {
 	callerStack, callerBufPtr = captureCurrentGoroutineStack()
 	gid, parentGID, creatorFunc = parseStackGoroutineParentAndCreator(callerStack)
 	fastTag, hasFastTag := p.activeFastPrimaryTag()
 	isFastPrimaryCaller := hasFastTag && p.samplingActive.Load() &&
-		bytes.Contains(callerStack, fastPrimarySamplerMarkers[fastTag]) &&
+		currentStackHasFastPrimaryTag(callerStack, fastTag) &&
 		gid != p.fallbackGID.Load() && !p.hasOverflowSamplingGID(gid)
 
 	if p.samplingActive.Load() && p.samplingGID.Load() == 0 {
@@ -2105,10 +3480,10 @@ func (p *pressureState) inspectCurrentAndResolvePrimary() (gid, parentGID uint64
 			}
 			p.samplingResolveMu.Unlock()
 		} else {
-			_, allStacks, allBufPtr = p.resolvePrimaryFromAllStacksLocked()
+			_, stacks = p.resolvePrimaryFromAllStacksLocked()
 		}
 	}
-	return gid, parentGID, creatorFunc, callerStack, callerBufPtr, allStacks, allBufPtr
+	return gid, parentGID, creatorFunc, callerStack, callerBufPtr, stacks
 }
 
 func (p *pressureState) hasActiveSampler() bool {
@@ -2117,12 +3492,16 @@ func (p *pressureState) hasActiveSampler() bool {
 		p.overflowSamplingCount.Load() > 0
 }
 
-func (p *pressureState) checkSamplingGoroutine() (bool, uint64) {
-	sampling, rootGID, _ := p.checkSamplingGoroutineOrChild()
-	if !sampling {
-		return false, 0
+func (p *pressureState) checkSamplingGoroutineWithSlot() (sampling bool, rootGID uint64, slot int, ambiguous bool) {
+	coord := p.coord()
+	if coord.options.hasCustomPressureFunc && coord.hasActiveSampler() {
+		sampling, rootGID, _, slot, ambiguous = coord.checkSamplingGoroutineOrChildSlowWithSlot()
+		if !sampling {
+			return false, 0, 0, false
+		}
+		return true, rootGID, slot, ambiguous
 	}
-	return true, rootGID
+	return false, 0, 0, false
 }
 
 func canBeDescendantOf(gid, parentGID, ownerGID, ownerParentGID uint64) bool {
@@ -2142,6 +3521,10 @@ type overflowSamplerInfo struct {
 	parentGID       uint64
 	startPanicEpoch uint64
 	startSnapSeq    uint64
+	startExitedSeq  uint64
+	sampleSeq       uint64
+	slotTagAddr     uintptr
+	inHookSeq       *atomic.Uint64
 }
 
 func extractOverflowSamplerInfo(v any) overflowSamplerInfo {
@@ -2189,17 +3572,23 @@ func (p *pressureState) initCoordinator(hasOnEvict bool) {
 		return
 	}
 	if hasOnEvict {
-		p.evictLabelRing.Store(newEvictLabelRing())
+		p.evictLabelRing.Store(newEvictLabelRing(p.coordID()))
 	}
 	if p.options.hasCustomPressureFunc || hasOnEvict {
-		p.observePreHookLiveGIDs(false)
+		var fastSnap goidFastSnap
+		var fastOK bool
 		if hasOnEvict {
-			p.evictRingEpochGCreated = p.lastObservedGCreated.Load()
-			p.evictSnapGCreated = p.evictRingEpochGCreated
-			if snap, ok := captureGoidFastSnap(); ok {
-				p.evictGoidSnap = snap
+			fastSnap, fastOK = captureQuiescentGoidFastSnap(&p.evictGoidSnap)
+		}
+		snap, snapG := p.observePreHookLiveGIDs(false)
+		if hasOnEvict {
+			p.evictStartSnapSeq.Store(snap)
+			p.evictRingEpochGCreated = snapG
+			p.evictSnapGCreated = snapG
+			if fastOK {
+				p.evictGoidSnap = fastSnap
 			} else {
-				p.evictGoidSnap = goidFastSnap{goidSum: math.MaxUint64}
+				p.evictGoidSnap.clear()
 			}
 		}
 	}
@@ -2245,7 +3634,14 @@ func (p *pressureState) isEvictIdleForPrune(holdsEvictMu bool) bool {
 }
 
 func (p *pressureState) canPrunePreHookNow(holdsEvictMu bool) bool {
-	return p.activeSnapSamplers.Load() == 0 && p.isEvictIdleForPrune(holdsEvictMu)
+	// Read preHookSnapWaiters strictly before activeSnapSamplers while holding preHookMu
+	// with preHookPruning==true: every waiter incremented activeSnapSamplers before
+	// preHookSnapWaiters, and any waiter that decrements preHookSnapWaiters off-lock
+	// (tryFastPreHookSnap / trySkipPrimaryQuiescentSnap) subsequently checks
+	// preHookPruning before preHookSnapSeq, so active - waiters never undercounts a
+	// sampler that can observe a pre-prune snapshot.
+	waiters := p.preHookSnapWaiters.Load()
+	return p.activeSnapSamplers.Load() <= waiters && p.isEvictIdleForPrune(holdsEvictMu)
 }
 
 func (p *pressureState) capturePreHookPruneGuard(canPrune, holdsEvictMu bool) (bool, uint64) {
@@ -2262,41 +3658,61 @@ func (p *pressureState) confirmPreHookPruneGuard(holdsEvictMu, wasIdle bool, evi
 	return holdsEvictMu || p.evictHoldSeq.Load() == evictSeqBefore
 }
 
-func (p *pressureState) tryFastPreHookSnap(acquireSamplerSnap bool, sampleBuf *[1]metrics.Sample) uint64 {
+func (p *pressureState) tryFastPreHookSnap(holdsSamplerSnap bool, sampleBuf *[1]metrics.Sample) (uint64, uint64) {
 	lastG := p.lastObservedGCreated.Load()
+	snap := p.preHookSnapSeq.Load()
+	if snap == 0 || lastG == 0 || p.preHookPruning.Load() {
+		return 0, 0
+	}
 	var curG uint64
 	if sampleBuf != nil {
 		curG = readGoroutinesCreatedInto(sampleBuf)
 	} else {
 		curG = readGoroutinesCreated()
 	}
-	snap := p.preHookSnapSeq.Load()
-	if snap == 0 || curG != lastG {
-		return 0
+	if curG != lastG {
+		return 0, 0
 	}
-	if !acquireSamplerSnap {
-		return snap
+	if !holdsSamplerSnap {
+		if p.preHookPruning.Load() || p.preHookSnapSeq.Load() != snap {
+			return 0, 0
+		}
+		return snap, curG
 	}
-	p.activeSnapSamplers.Add(1)
-	if p.preHookSnapSeq.Load() == snap && !p.preHookPruning.Load() {
-		return snap
+	// Transition from waiter to active snapshot holder strictly before the Dekker check:
+	// if a concurrent pruner observed our waiter count after setting preHookPruning=true,
+	// this check is guaranteed to observe preHookPruning==true or an advanced preHookSnapSeq.
+	p.preHookSnapWaiters.Add(-1)
+	if !p.preHookPruning.Load() && p.preHookSnapSeq.Load() == snap {
+		return snap, curG
 	}
-	p.activeSnapSamplers.Add(-1)
-	return 0
+	p.preHookSnapWaiters.Add(1)
+	return 0, 0
 }
 
-func (p *pressureState) observePreHookLiveGIDsWithSample(canPrune, holdsEvictMu, acquireSamplerSnap bool, sampleBuf *[1]metrics.Sample) uint64 {
-	if snap := p.tryFastPreHookSnap(acquireSamplerSnap, sampleBuf); snap != 0 {
-		return snap
+func (p *pressureState) applyPreHookLiveGIDsFromStacksLocked(allStacks []byte, newSnap uint64, holdsEvictMu, wasIdle bool, evictSeqBefore uint64) {
+	var keep map[uint64]struct{}
+	if wasIdle && isCompleteAllStacksDump(allStacks) {
+		keep = make(map[uint64]struct{}, 64)
+	}
+	collectLiveAndParentGIDs(allStacks, newSnap, p.preHookLiveGIDs, keep)
+	if keep != nil && p.confirmPreHookPruneGuard(holdsEvictMu, wasIdle, evictSeqBefore) {
+		pruneUnreferencedKeys(p.preHookLiveGIDs, keep)
+	}
+}
+
+func (p *pressureState) observePreHookLiveGIDsWithWaiter(canPrune, holdsEvictMu, holdsSamplerSnap bool, sampleBuf *[1]metrics.Sample) (uint64, uint64) {
+	if snap, obsG := p.tryFastPreHookSnap(holdsSamplerSnap, sampleBuf); snap != 0 {
+		return snap, obsG
 	}
 	p.preHookMu.Lock()
 	defer p.preHookMu.Unlock()
+	if holdsSamplerSnap {
+		defer p.preHookSnapWaiters.Add(-1)
+	}
 	curG := readGoroutinesCreated()
-	if snap := p.preHookSnapSeq.Load(); snap != 0 && curG == p.lastObservedGCreated.Load() {
-		if acquireSamplerSnap {
-			p.activeSnapSamplers.Add(1)
-		}
-		return snap
+	if snap := p.preHookSnapSeq.Load(); snap != 0 && curG != 0 && curG == p.lastObservedGCreated.Load() {
+		return snap, curG
 	}
 	if p.preHookLiveGIDs == nil {
 		p.preHookLiveGIDs = make(map[uint64]uint64, 64)
@@ -2307,23 +3723,20 @@ func (p *pressureState) observePreHookLiveGIDsWithSample(canPrune, holdsEvictMu,
 	allStacks, bufPtr := captureAllGoroutineStacks()
 	defer releaseAllGoroutineStacks(bufPtr)
 	newSnap := p.preHookSnapSeq.Load() + 1
-	var keep map[uint64]struct{}
-	if wasIdle {
-		keep = make(map[uint64]struct{}, 64)
-	}
-	collectLiveAndParentGIDs(allStacks, newSnap, p.preHookLiveGIDs, keep)
-	if keep != nil && p.confirmPreHookPruneGuard(holdsEvictMu, wasIdle, evictSeqBefore) {
-		pruneUnreferencedKeys(p.preHookLiveGIDs, keep)
-	}
+	p.applyPreHookLiveGIDsFromStacksLocked(allStacks, newSnap, holdsEvictMu, wasIdle, evictSeqBefore)
 	p.preHookSnapSeq.Store(newSnap)
 	p.lastObservedGCreated.Store(curG)
-	if acquireSamplerSnap {
-		p.activeSnapSamplers.Add(1)
-	}
-	return newSnap
+	return newSnap, curG
 }
 
-func (p *pressureState) observePreHookLiveGIDs(canPrune bool) uint64 {
+func (p *pressureState) observePreHookLiveGIDsWithSample(canPrune, holdsEvictMu, holdsSamplerSnap bool, sampleBuf *[1]metrics.Sample) (uint64, uint64) {
+	if holdsSamplerSnap {
+		p.preHookSnapWaiters.Add(1)
+	}
+	return p.observePreHookLiveGIDsWithWaiter(canPrune, holdsEvictMu, holdsSamplerSnap, sampleBuf)
+}
+
+func (p *pressureState) observePreHookLiveGIDs(canPrune bool) (uint64, uint64) {
 	return p.observePreHookLiveGIDsWithSample(canPrune, false, false, nil)
 }
 
@@ -2350,33 +3763,7 @@ func (p *pressureState) isCachedNonDescendantParent(parentGID, sig uint64) bool 
 		p.nonDescendantParentGID.Load() == parentGID
 }
 
-func (p *pressureState) recordExitedSamplerGID(gid uint64) {
-	if gid == 0 {
-		return
-	}
-	idx := p.exitedSamplerSeq.Add(1) & uint64(len(p.exitedSamplerGIDs)-1)
-	p.exitedSamplerGIDs[idx].Store(gid)
-}
-
-func recordPanickedMapEntryLocked(m map[uint64]uint64, seq *atomic.Uint64, gid, epoch uint64) bool {
-	if gid == 0 {
-		return false
-	}
-	if prev, exists := m[gid]; exists {
-		if epoch < prev {
-			m[gid] = epoch
-		}
-		return false
-	}
-	m[gid] = epoch
-	seq.Add(1)
-	return true
-}
-
-func (p *pressureState) prunePanickedMapsLocked(allStacks []byte) {
-	if len(p.panickedRootMap)+len(p.panickedDescMap) <= 64 {
-		return
-	}
+func collectKeepGIDsFromStacks(allStacks []byte) map[uint64]struct{} {
 	keep := make(map[uint64]struct{}, 64)
 	for rem := allStacks; len(rem) > 0; {
 		var blk []byte
@@ -2389,8 +3776,115 @@ func (p *pressureState) prunePanickedMapsLocked(allStacks []byte) {
 			keep[pGID] = struct{}{}
 		}
 	}
-	pruneUnreferencedKeys(p.panickedRootMap, keep)
-	pruneUnreferencedKeys(p.panickedDescMap, keep)
+	return keep
+}
+
+func (p *pressureState) pruneExitedSamplersWithKeepLocked(keep map[uint64]struct{}, seqBefore uint64) {
+	for gid, entrySeq := range p.exitedSamplers {
+		if entrySeq <= seqBefore {
+			if _, ok := keep[gid]; !ok {
+				delete(p.exitedSamplers, gid)
+			}
+		}
+	}
+	if len(p.exitedSamplers) == 0 {
+		p.hasExitedSamplers.Store(false)
+	}
+	p.exitedSamplerPruneThreshold = max(64, len(p.exitedSamplers)*2)
+}
+
+func (p *pressureState) pruneExitedSamplersFromStacks(allStacks []byte, seqBefore uint64) {
+	if len(allStacks) == 0 {
+		return
+	}
+	if len(allStacks) >= maxAllStacksSize {
+		p.panickedMu.Lock()
+		p.exitedSamplerPruneThreshold = max(64, len(p.exitedSamplers)*2)
+		p.panickedMu.Unlock()
+		return
+	}
+	keep := collectKeepGIDsFromStacks(allStacks)
+	p.panickedMu.Lock()
+	if p.activeSamplerWalkers.Load() == 0 {
+		p.pruneExitedSamplersWithKeepLocked(keep, seqBefore)
+	}
+	p.panickedMu.Unlock()
+}
+
+func (p *pressureState) pruneExitedSamplers() {
+	if p.activeSamplerWalkers.Load() != 0 {
+		return
+	}
+	seqBefore := p.exitedSamplerSeq.Load()
+	allStacks, bufPtr := captureAllGoroutineStacks()
+	defer releaseAllGoroutineStacks(bufPtr)
+	p.pruneExitedSamplersFromStacks(allStacks, seqBefore)
+}
+
+func (p *pressureState) recordExitedSamplerGID(gid uint64) {
+	if gid == 0 {
+		return
+	}
+	p.panickedMu.Lock()
+	if p.exitedSamplers == nil {
+		p.exitedSamplers = make(map[uint64]uint64, 16)
+	}
+	p.exitedSamplers[gid] = p.exitedSamplerSeq.Add(1)
+	if !p.hasExitedSamplers.Load() {
+		p.hasExitedSamplers.Store(true)
+	}
+	threshold := max(64, p.exitedSamplerPruneThreshold)
+	needPrune := len(p.exitedSamplers) > threshold
+	p.panickedMu.Unlock()
+	if needPrune {
+		p.pruneExitedSamplers()
+	}
+}
+
+type panickedMapEntry struct {
+	epoch uint64
+	seq   uint64
+}
+
+func recordPanickedMapEntryLocked(m map[uint64]panickedMapEntry, seqCounter *atomic.Uint64, gid, epoch uint64) bool {
+	if gid == 0 {
+		return false
+	}
+	nextSeq := seqCounter.Add(1)
+	if prev, exists := m[gid]; exists {
+		improved := epoch < prev.epoch
+		if improved {
+			prev.epoch = epoch
+		}
+		prev.seq = nextSeq
+		m[gid] = prev
+		return improved
+	}
+	m[gid] = panickedMapEntry{epoch: epoch, seq: nextSeq}
+	return true
+}
+
+func prunePanickedMapWithKeepLocked(m map[uint64]panickedMapEntry, keep map[uint64]struct{}, seqBefore uint64) {
+	for gid, entry := range m {
+		if entry.seq <= seqBefore {
+			if _, ok := keep[gid]; !ok {
+				delete(m, gid)
+			}
+		}
+	}
+}
+
+func (p *pressureState) prunePanickedMapsLocked(allStacks []byte, rootSeqBefore, descSeqBefore, exitedSeqBefore uint64) {
+	if !isCompleteAllStacksDump(allStacks) || p.activeSamplerWalkers.Load() != 0 {
+		return
+	}
+	if len(p.panickedRootMap)+len(p.panickedDescMap) <= 64 && len(p.exitedSamplers) <= 64 {
+		return
+	}
+	keep := collectKeepGIDsFromStacks(allStacks)
+	prunePanickedMapWithKeepLocked(p.panickedRootMap, keep, rootSeqBefore)
+	prunePanickedMapWithKeepLocked(p.panickedDescMap, keep, descSeqBefore)
+	p.pruneExitedSamplersWithKeepLocked(keep, exitedSeqBefore)
 }
 
 func (p *pressureState) lookupPanickedEpoch(gid uint64) (rootEpoch uint64, inRoot bool, descEpoch uint64, inDesc bool) {
@@ -2398,10 +3892,11 @@ func (p *pressureState) lookupPanickedEpoch(gid uint64) (rootEpoch uint64, inRoo
 		return 0, false, 0, false
 	}
 	p.panickedMu.Lock()
-	rootEpoch, inRoot = p.panickedRootMap[gid]
-	descEpoch, inDesc = p.panickedDescMap[gid]
+	var rootEntry, descEntry panickedMapEntry
+	rootEntry, inRoot = p.panickedRootMap[gid]
+	descEntry, inDesc = p.panickedDescMap[gid]
 	p.panickedMu.Unlock()
-	return rootEpoch, inRoot, descEpoch, inDesc
+	return rootEntry.epoch, inRoot, descEntry.epoch, inDesc
 }
 
 func (p *pressureState) isPanickedDescendantForEpoch(gid, startPanicEpoch uint64) bool {
@@ -2412,20 +3907,30 @@ func (p *pressureState) isPanickedDescendantForEpoch(gid, startPanicEpoch uint64
 	return inDesc && descEpoch <= startPanicEpoch && !p.isCurrentGoroutineSampling(gid)
 }
 
+func (p *pressureState) isPanickedMatchLocked(gid, startPanicEpoch uint64) bool {
+	if rootEntry, inRoot := p.panickedRootMap[gid]; inRoot && rootEntry.epoch <= startPanicEpoch {
+		return true
+	}
+	descEntry, inDesc := p.panickedDescMap[gid]
+	return inDesc && descEntry.epoch <= startPanicEpoch
+}
+
 func (p *pressureState) isExitedOrPanickedForEpoch(gid, startPanicEpoch uint64) bool {
 	if gid == 0 || p.isCurrentGoroutineSampling(gid) {
 		return false
 	}
-	rootEpoch, inRoot, descEpoch, inDesc := p.lookupPanickedEpoch(gid)
-	if (inRoot && rootEpoch <= startPanicEpoch) || (inDesc && descEpoch <= startPanicEpoch) {
-		return !p.isCurrentGoroutineSampling(gid)
+	hasPanicked := p.hasPanickedEntries.Load()
+	hasExited := p.hasExitedSamplers.Load()
+	if !hasPanicked && !hasExited {
+		return false
 	}
-	for i := range len(p.exitedSamplerGIDs) {
-		if p.exitedSamplerGIDs[i].Load() == gid {
-			return !p.isCurrentGoroutineSampling(gid)
-		}
+	p.panickedMu.Lock()
+	matched := hasPanicked && p.isPanickedMatchLocked(gid, startPanicEpoch)
+	if !matched && hasExited {
+		_, matched = p.exitedSamplers[gid]
 	}
-	return false
+	p.panickedMu.Unlock()
+	return matched && !p.isCurrentGoroutineSampling(gid)
 }
 
 func (p *pressureState) slotStartSnapSeq(gid uint64, slot int) uint64 {
@@ -2442,10 +3947,7 @@ func (p *pressureState) slotStartSnapSeq(gid uint64, slot int) uint64 {
 	}
 }
 
-func (p *pressureState) seedDirectPanickedChildrenLocked(allStacks, callerStack []byte, hookIdx int, actualGID, startSnap uint64) bool {
-	if !hasCallFrameAboveHook(callerStack[:hookIdx]) {
-		return false
-	}
+func (p *pressureState) seedDirectChildrenAtEpochZeroLocked(allStacks []byte, actualGID, startSnap uint64) bool {
 	added := false
 	for rem := allStacks; len(rem) > 0; {
 		var blk []byte
@@ -2462,6 +3964,13 @@ func (p *pressureState) seedDirectPanickedChildrenLocked(allStacks, callerStack 
 		}
 	}
 	return added
+}
+
+func (p *pressureState) seedDirectPanickedChildrenLocked(allStacks, callerStack []byte, hookIdx int, actualGID, startSnap uint64) bool {
+	if !hasCallFrameAboveHook(callerStack[:hookIdx]) {
+		return false
+	}
+	return p.seedDirectChildrenAtEpochZeroLocked(allStacks, actualGID, startSnap)
 }
 
 func (p *pressureState) recordDeadParentOrphanLocked(allStacks, callerStack []byte, hookIdx int, gCreator, blk []byte, pGID, gID, startSnap, mapEpoch uint64) bool {
@@ -2486,8 +3995,8 @@ func (p *pressureState) expandPanickedStepLocked(allStacks, callerStack []byte, 
 			continue
 		}
 		if pGID != 0 {
-			if parentEpoch, ok := p.panickedDescMap[pGID]; ok && (includeOrphans || parentEpoch == 0) {
-				if recordPanickedMapEntryLocked(p.panickedDescMap, &p.panickedDescendantSeq, gID, max(parentEpoch, tagEpoch)) {
+			if parentEntry, ok := p.panickedDescMap[pGID]; ok && (includeOrphans || parentEntry.epoch == 0) {
+				if recordPanickedMapEntryLocked(p.panickedDescMap, &p.panickedDescendantSeq, gID, max(parentEntry.epoch, tagEpoch)) {
 					added = true
 				}
 				continue
@@ -2500,22 +4009,28 @@ func (p *pressureState) expandPanickedStepLocked(allStacks, callerStack []byte, 
 	return added
 }
 
-func (p *pressureState) populatePanickedLineageLocked(allStacks, callerStack []byte, hookIdx int, actualGID, startSnap, mapEpoch uint64) {
+func (p *pressureState) populatePanickedLineageLocked(allStacks, callerStack []byte, hookIdx int, actualGID, startSnap, mapEpoch, rootSeqBefore, descSeqBefore, exitedSeqBefore uint64) {
 	if p.panickedRootMap == nil {
-		p.panickedRootMap = make(map[uint64]uint64, 8)
-		p.panickedDescMap = make(map[uint64]uint64, 16)
+		p.panickedRootMap = make(map[uint64]panickedMapEntry, 8)
+		p.panickedDescMap = make(map[uint64]panickedMapEntry, 16)
 	}
-	p.prunePanickedMapsLocked(allStacks)
+	p.prunePanickedMapsLocked(allStacks, rootSeqBefore, descSeqBefore, exitedSeqBefore)
 	recordPanickedMapEntryLocked(p.panickedRootMap, &p.panickedRootSeq, actualGID, 0)
+	seeded := false
 	if hookIdx < 0 {
-		return
+		seeded = p.seedDirectChildrenAtEpochZeroLocked(allStacks, actualGID, startSnap)
+	} else {
+		seeded = p.seedDirectPanickedChildrenLocked(allStacks, callerStack, hookIdx, actualGID, startSnap)
 	}
-	if p.seedDirectPanickedChildrenLocked(allStacks, callerStack, hookIdx, actualGID, startSnap) {
+	if seeded {
 		for range 15 {
 			if !p.expandPanickedStepLocked(allStacks, callerStack, hookIdx, actualGID, startSnap, 0, false) {
 				break
 			}
 		}
+	}
+	if hookIdx < 0 {
+		return
 	}
 	for range 16 {
 		if !p.expandPanickedStepLocked(allStacks, callerStack, hookIdx, actualGID, startSnap, mapEpoch, true) {
@@ -2553,19 +4068,197 @@ func (p *pressureState) recordAbnormalSamplerExit(gid uint64, slot int) {
 		return
 	}
 	startSnap := p.slotStartSnapSeq(actualGID, slot)
-	hookIdx := bytes.LastIndex(callerStack, []byte("invokeAndStorePressure"))
-	var allStacks []byte
-	var allBufPtr *[16384]byte
-	if hookIdx >= 0 {
-		allStacks, allBufPtr = captureAllGoroutineStacks()
-		defer releaseAllGoroutineStacks(allBufPtr)
+	if bytes.Contains(callerStack, framesElidedMarker) {
+		if unelided := captureUnelidedCurrentGoroutineStack(actualGID); len(unelided) > 0 {
+			callerStack = unelided
+		}
 	}
+	callerStack = trimGoroutineAncestors(callerStack)
+	hookIdx := resolveHookSplitIdx(callerStack, []byte("invokeAndStorePressure("), p.samplerAncestorElidedOpts(slot, true))
+	rootSeqBefore := p.panickedRootSeq.Load()
+	descSeqBefore := p.panickedDescendantSeq.Load()
+	exitedSeqBefore := p.exitedSamplerSeq.Load()
+	allStacks, allBufPtr := captureAllGoroutineStacks()
+	defer releaseAllGoroutineStacks(allBufPtr)
 	p.panickedMu.Lock()
 	mapEpoch := p.panickedSamplerEpoch.Load() + 1
-	p.populatePanickedLineageLocked(allStacks, callerStack, hookIdx, actualGID, startSnap, mapEpoch)
+	p.populatePanickedLineageLocked(allStacks, callerStack, hookIdx, actualGID, startSnap, mapEpoch, rootSeqBefore, descSeqBefore, exitedSeqBefore)
 	p.hasPanickedEntries.Store(true)
 	p.advancePanickedEpochAtLeast(mapEpoch)
 	p.panickedMu.Unlock()
+}
+
+func (p *pressureState) hasSlotSnapGoroutinesCreated(slot int) bool {
+	switch slot {
+	case samplerSlotPrimary:
+		return p.hasPrimarySnapGoroutinesCreated()
+	case samplerSlotFallback:
+		return p.hasFallbackSnapGoroutinesCreated()
+	default:
+		return true
+	}
+}
+
+func (p *pressureState) recordConcurrentSamplerDirectChildrenOnExit(gid uint64, slot int) {
+	actualGID := gid
+	if actualGID == 0 {
+		callerStack, callerBufPtr := captureCurrentGoroutineStack()
+		actualGID = p.resolveExitingSamplerActualGID(callerStack, gid, slot)
+		releaseCurrentGoroutineStack(callerBufPtr)
+	}
+	if actualGID == 0 {
+		return
+	}
+	startSnap := p.slotStartSnapSeq(actualGID, slot)
+	// Load pruning watermarks strictly before captureAllGoroutineStacks so
+	// prunePanickedMapsLocked preserves concurrently recorded lineage
+	// (matching recordAbnormalSamplerExit).
+	rootSeqBefore := p.panickedRootSeq.Load()
+	descSeqBefore := p.panickedDescendantSeq.Load()
+	exitedSeqBefore := p.exitedSamplerSeq.Load()
+	allStacks, allBufPtr := captureAllGoroutineStacks()
+	defer releaseAllGoroutineStacks(allBufPtr)
+	if len(allStacks) == 0 {
+		return
+	}
+	p.panickedMu.Lock()
+	if p.panickedRootMap == nil {
+		p.panickedRootMap = make(map[uint64]panickedMapEntry, 8)
+		p.panickedDescMap = make(map[uint64]panickedMapEntry, 16)
+	}
+	p.prunePanickedMapsLocked(allStacks, rootSeqBefore, descSeqBefore, exitedSeqBefore)
+	if p.seedDirectChildrenAtEpochZeroLocked(allStacks, actualGID, startSnap) {
+		for range 15 {
+			if !p.expandPanickedStepLocked(allStacks, nil, -1, actualGID, startSnap, 0, false) {
+				break
+			}
+		}
+		p.hasPanickedEntries.Store(true)
+	}
+	p.panickedMu.Unlock()
+}
+
+type samplerTagState struct {
+	heldTag      unsafe.Pointer
+	restoreLabel unsafe.Pointer
+	restored     bool
+}
+
+func (p *pressureState) isSamplerRingTag(label unsafe.Pointer) bool {
+	return isCoordSamplerRingTag(label, p.coordIDVal.Load())
+}
+
+func (p *pressureState) acquireSamplerSlotTag(slot int) unsafe.Pointer {
+	switch slot {
+	case samplerSlotPrimary:
+		if p.primaryReusableTag == nil {
+			p.primaryReusableTag = newSamplerTag(p.coordID())
+		}
+		return p.primaryReusableTag
+	case samplerSlotFallback:
+		if p.fallbackReusableTag == nil {
+			p.fallbackReusableTag = newSamplerTag(p.coordID())
+		}
+		return p.fallbackReusableTag
+	default:
+		return newSamplerTag(p.coordID())
+	}
+}
+
+func (p *pressureState) enterSamplerSlotTag(slot int) samplerTagState {
+	prev := runtimeGetProfLabel()
+	if prev != nil && !p.isSamplerRingTag(prev) {
+		return samplerTagState{}
+	}
+	tag := p.acquireSamplerSlotTag(slot)
+	runtimeSetProfLabel(tag)
+	return samplerTagState{
+		heldTag:      tag,
+		restoreLabel: prev,
+	}
+}
+
+func (p *pressureState) restoreSamplerSlotTag(heldTag, restoreLabel unsafe.Pointer) bool {
+	if heldTag == nil {
+		return false
+	}
+	if runtimeGetProfLabel() == heldTag {
+		runtimeSetProfLabel(restoreLabel)
+		return false
+	}
+	return true
+}
+
+func (p *pressureState) hasPrimarySnapGoroutinesCreated() bool {
+	if matchesGoidFastSnap(&p.primaryGoidSnap) {
+		return false
+	}
+	return p.hasPrimarySnapGoroutinesCreatedSlow()
+}
+
+//go:noinline
+func (p *pressureState) hasPrimarySnapGoroutinesCreatedSlow() bool {
+	preSnap, preOK := captureQuiescentGoidFastSnap(&p.primaryGoidSnap)
+	if preOK && preSnap.matchesQuiescent(&p.primaryGoidSnap) {
+		p.primaryGoidSnap = preSnap
+		return false
+	}
+	if p.primarySnapGCreated == 0 || readGoroutinesCreatedInto(&p.primaryGCreatedSample) != p.primarySnapGCreated {
+		return true
+	}
+	if preOK {
+		p.primaryGoidSnap = preSnap
+	}
+	return false
+}
+
+func (p *pressureState) hasFallbackSnapGoroutinesCreated() bool {
+	return p.fallbackSnapGCreated == 0 || readGoroutinesCreatedInto(&p.fallbackGCreatedSample) != p.fallbackSnapGCreated
+}
+
+func (p *pressureState) retireReusableSamplerTagIfNeeded(slot int, completed, tampered bool) (probed, goroutinesCreated bool) {
+	var tagPtr *unsafe.Pointer
+	switch slot {
+	case samplerSlotPrimary:
+		tagPtr = &p.primaryReusableTag
+	case samplerSlotFallback:
+		tagPtr = &p.fallbackReusableTag
+	default:
+		return false, false
+	}
+	if *tagPtr == nil {
+		return false, false
+	}
+	if !completed || tampered {
+		*tagPtr = nil
+		return false, false
+	}
+	created := p.hasSlotSnapGoroutinesCreated(slot)
+	if created {
+		*tagPtr = nil
+	}
+	return true, created
+}
+
+func (p *pressureState) finishSamplerSlotTag(gid uint64, slot int, tagState *samplerTagState, completed bool) {
+	if tagState.restored {
+		return
+	}
+	tampered := p.restoreSamplerSlotTag(tagState.heldTag, tagState.restoreLabel)
+	tagState.restored = true
+	var probed, goroutinesCreated bool
+	if tagState.heldTag != nil {
+		probed, goroutinesCreated = p.retireReusableSamplerTagIfNeeded(slot, completed, tampered)
+	}
+	if !completed || p.activeSnapSamplers.Load() <= 1 {
+		return
+	}
+	if !probed {
+		goroutinesCreated = p.hasSlotSnapGoroutinesCreated(slot)
+	}
+	if goroutinesCreated {
+		p.recordConcurrentSamplerDirectChildrenOnExit(gid, slot)
+	}
 }
 
 func (p *pressureState) preRejectSamplerSlot(gid, parentGID, sGID, sParentGID, sig, panicEpoch, snapSeq uint64) bool {
@@ -2581,87 +4274,487 @@ func (p *pressureState) preRejectSamplerSlot(gid, parentGID, sGID, sParentGID, s
 	return p.isCachedNonDescendantParent(parentGID, sig) || p.wasLiveAtOrBeforeSnap(parentGID, snapSeq)
 }
 
-func (p *pressureState) isDescendantOfSamplerSlot(gid, parentGID uint64, creatorFunc, callerStack []byte, allStacks *[]byte, allBufPtr **([16384]byte), sGID, sParentGID, sig, panicEpoch, snapSeq uint64) bool {
-	if p.preRejectSamplerSlot(gid, parentGID, sGID, sParentGID, sig, panicEpoch, snapSeq) {
-		return false
+func beginSampleSeq(seq *atomic.Uint64) uint64 {
+	next := seq.Load() + 1
+	if next&1 == 0 {
+		next++
 	}
-	if len(*allStacks) == 0 {
-		*allStacks, *allBufPtr = captureAllGoroutineStacks()
-	}
-	rejectFn := func(ancGID uint64) bool {
-		if ancGID == sGID {
-			return false
-		}
-		if p.wasLiveAtOrBeforeSnap(ancGID, snapSeq) {
-			return true
-		}
-		return p.isExitedOrPanickedForEpoch(ancGID, panicEpoch)
-	}
-	if _, ok := findAncestorCreatorAboveHookOpts(*allStacks, callerStack, parentGID, creatorFunc, []byte("invokeAndStorePressure"), func(ancGID uint64) bool {
-		return ancGID == sGID
-	}, rejectFn); ok {
-		return true
-	}
-	if parentGID != sGID && sig != 0 && p.activeSamplerSig() == sig {
-		p.nonDescendantParentGID.Store(parentGID)
-		p.nonDescendantSeq.Store(sig)
-	}
-	return false
+	seq.Store(next)
+	return next
 }
 
-func (p *pressureState) checkOverflowSamplerSlots(gid, parentGID uint64, creatorFunc, callerStack []byte, allStacks *[]byte, allBufPtr **([16384]byte)) (uint64, bool) {
-	if p.overflowSamplingCount.Load() <= 0 {
-		return 0, false
+func endSampleSeq(seq *atomic.Uint64) {
+	if cur := seq.Load(); cur&1 != 0 {
+		seq.Store(cur + 1)
 	}
-	var matchedGID uint64
+}
+
+type samplerSlotSnap struct {
+	sGID           uint64
+	sParentGID     uint64
+	sig            uint64
+	panicEpoch     uint64
+	snapSeq        uint64
+	startExitedSeq uint64
+	sampleSeq      uint64
+	slotTagAddr    uintptr
+	inHookSeq      *atomic.Uint64
+	slot           int
+}
+
+type samplerStacksCache struct {
+	allStacks         []byte
+	bufPtr            *[16384]byte
+	primarySeq        uint64
+	fallbackSeq       uint64
+	overflowSeq       uint64
+	overflowInHookSeq *atomic.Uint64
+	primaryInHook     bool
+	fallbackInHook    bool
+	overflowInHook    bool
+}
+
+type samplerInHookSnap struct {
+	primarySeq  uint64
+	fallbackSeq uint64
+	overflowSeq uint64
+}
+
+func loadSamplerInHookSnap(p *pressureState, overflowInHook *atomic.Uint64) samplerInHookSnap {
+	var oSeq uint64
+	if overflowInHook != nil {
+		oSeq = overflowInHook.Load()
+	}
+	return samplerInHookSnap{
+		primarySeq:  p.primaryInHookSeq.Load(),
+		fallbackSeq: p.fallbackInHookSeq.Load(),
+		overflowSeq: oSeq,
+	}
+}
+
+func isSeqStableInHook(before, after uint64) bool {
+	return (before&1) != 0 && before == after
+}
+
+func needsInHookEntryRetry(before, after uint64) bool {
+	return (after&1) != 0 && before != after
+}
+
+func (c *samplerStacksCache) release() {
+	releaseAllGoroutineStacks(c.bufPtr)
+	c.allStacks = nil
+	c.bufPtr = nil
+}
+
+func (c *samplerStacksCache) isFreshFor(slot samplerSlotSnap) bool {
+	if len(c.allStacks) == 0 {
+		return false
+	}
+	switch slot.slot {
+	case samplerSlotPrimary:
+		return c.primarySeq == slot.sampleSeq
+	case samplerSlotFallback:
+		return c.fallbackSeq == slot.sampleSeq
+	default:
+		return c.overflowSeq >= slot.sampleSeq
+	}
+}
+
+func (c *samplerStacksCache) slotNeedsRetry(slot samplerSlotSnap, before, after samplerInHookSnap) bool {
+	switch slot.slot {
+	case samplerSlotPrimary:
+		return needsInHookEntryRetry(before.primarySeq, after.primarySeq)
+	case samplerSlotFallback:
+		return needsInHookEntryRetry(before.fallbackSeq, after.fallbackSeq)
+	default:
+		return slot.inHookSeq != nil && needsInHookEntryRetry(before.overflowSeq, after.overflowSeq)
+	}
+}
+
+func (c *samplerStacksCache) captureWithInHook(p *pressureState, slot samplerSlotSnap, hasTargetSlot bool) {
+	for attempt := range 2 {
+		c.release()
+		c.primarySeq = p.primarySampleSeq.Load()
+		c.fallbackSeq = p.fallbackSampleSeq.Load()
+		c.overflowSeq = p.overflowSampleSeq.Load()
+		before := loadSamplerInHookSnap(p, slot.inHookSeq)
+		c.allStacks, c.bufPtr = captureAllGoroutineStacks()
+		after := loadSamplerInHookSnap(p, slot.inHookSeq)
+		c.primaryInHook = isSeqStableInHook(before.primarySeq, after.primarySeq)
+		c.fallbackInHook = isSeqStableInHook(before.fallbackSeq, after.fallbackSeq)
+		c.overflowInHookSeq = slot.inHookSeq
+		c.overflowInHook = slot.inHookSeq != nil && isSeqStableInHook(before.overflowSeq, after.overflowSeq)
+		if attempt == 1 {
+			return
+		}
+		retry := needsInHookEntryRetry(before.primarySeq, after.primarySeq)
+		if hasTargetSlot {
+			retry = c.slotNeedsRetry(slot, before, after)
+		}
+		if !retry {
+			return
+		}
+	}
+}
+
+func (c *samplerStacksCache) allowElidedHookFor(slot samplerSlotSnap) bool {
+	switch slot.slot {
+	case samplerSlotPrimary:
+		return c.primaryInHook
+	case samplerSlotFallback:
+		return c.fallbackInHook
+	default:
+		return slot.inHookSeq != nil && c.overflowInHookSeq == slot.inHookSeq && c.overflowInHook
+	}
+}
+
+func (c *samplerStacksCache) needsSlotInHookRecapture(p *pressureState, slot samplerSlotSnap) bool {
+	var inHookSeq *atomic.Uint64
+	switch slot.slot {
+	case samplerSlotPrimary:
+		if c.primaryInHook {
+			return false
+		}
+		inHookSeq = &p.primaryInHookSeq
+	case samplerSlotFallback:
+		if c.fallbackInHook {
+			return false
+		}
+		inHookSeq = &p.fallbackInHookSeq
+	default:
+		if slot.inHookSeq == nil || (c.overflowInHookSeq == slot.inHookSeq && c.overflowInHook) {
+			return false
+		}
+		inHookSeq = slot.inHookSeq
+	}
+	if inHookSeq.Load()&1 == 0 {
+		return false
+	}
+	blk, _, _, found := findGoroutineBlockByID(c.allStacks, slot.sGID)
+	if !found {
+		return false
+	}
+	blk = trimGoroutineAncestors(blk)
+	return bytes.Contains(blk, framesElidedMarker)
+}
+
+func (c *samplerStacksCache) ensureForWithInHook(p *pressureState, slot samplerSlotSnap) ([]byte, bool) {
+	if !c.isFreshFor(slot) || c.needsSlotInHookRecapture(p, slot) {
+		c.captureWithInHook(p, slot, true)
+	}
+	return c.allStacks, c.allowElidedHookFor(slot)
+}
+
+func (p *pressureState) isOverflowSamplerActive(oGID, sampleSeq uint64) bool {
+	if oGID == 0 || sampleSeq == 0 {
+		return false
+	}
+	v, ok := p.overflowSamplingGIDs.Load(oGID)
+	return ok && extractOverflowSamplerInfo(v).sampleSeq == sampleSeq
+}
+
+func (p *pressureState) isSamplerSlotStillActive(slot samplerSlotSnap) bool {
+	switch slot.slot {
+	case samplerSlotPrimary:
+		return slot.sampleSeq&1 != 0 && p.primarySampleSeq.Load() == slot.sampleSeq
+	case samplerSlotFallback:
+		return slot.sampleSeq&1 != 0 && p.fallbackSampleSeq.Load() == slot.sampleSeq
+	default:
+		return p.isOverflowSamplerActive(slot.sGID, slot.sampleSeq)
+	}
+}
+
+func (p *pressureState) loadPrimarySlotSnap(sig uint64) (samplerSlotSnap, bool) {
+	seq := p.primarySampleSeq.Load()
+	if seq&1 == 0 {
+		return samplerSlotSnap{}, false
+	}
+	sGID := p.samplingGID.Load()
+	slotTagAddr := p.primarySlotTag.Load()
+	if sGID == 0 && slotTagAddr == 0 {
+		return samplerSlotSnap{}, false
+	}
+	snap := samplerSlotSnap{
+		sGID:           sGID,
+		sParentGID:     p.samplingParentGID.Load(),
+		sig:            sig,
+		panicEpoch:     p.primaryStartPanicEpoch.Load(),
+		snapSeq:        p.primaryStartSnapSeq.Load(),
+		startExitedSeq: p.primaryStartExitedSeq.Load(),
+		sampleSeq:      seq,
+		slotTagAddr:    slotTagAddr,
+		slot:           samplerSlotPrimary,
+	}
+	if p.primarySampleSeq.Load() != seq {
+		return samplerSlotSnap{}, false
+	}
+	return snap, true
+}
+
+func (p *pressureState) loadFallbackSlotSnap() (samplerSlotSnap, bool) {
+	seq := p.fallbackSampleSeq.Load()
+	if seq&1 == 0 {
+		return samplerSlotSnap{}, false
+	}
+	fGID := p.fallbackGID.Load()
+	if fGID == 0 {
+		return samplerSlotSnap{}, false
+	}
+	snap := samplerSlotSnap{
+		sGID:           fGID,
+		sParentGID:     p.fallbackParentGID.Load(),
+		panicEpoch:     p.fallbackStartPanicEpoch.Load(),
+		snapSeq:        p.fallbackStartSnapSeq.Load(),
+		startExitedSeq: p.fallbackStartExitedSeq.Load(),
+		sampleSeq:      seq,
+		slotTagAddr:    p.fallbackSlotTag.Load(),
+		slot:           samplerSlotFallback,
+	}
+	if p.fallbackSampleSeq.Load() != seq {
+		return samplerSlotSnap{}, false
+	}
+	return snap, true
+}
+
+func (p *pressureState) samplerAncestorElidedOpts(slot int, allowElidedHook bool) ancestorElidedOpts {
+	opts := ancestorElidedOpts{
+		allowElidedHook: allowElidedHook,
+	}
+	if p.options.PressureFunc != nil {
+		opts.matchCallbackSym = p.matchesRegisteredPressureFuncSym
+	}
+	if slot == samplerSlotPrimary {
+		if fastTag, ok := p.activeFastPrimaryTag(); ok {
+			opts.fastHookMarker = fastPrimarySamplerMarkers[fastTag]
+			opts.fastMarkerAboveHook = true
+		}
+	}
+	return opts
+}
+
+func (p *pressureState) matchDescendantOfSamplerSlot(gid, parentGID uint64, creatorFunc, callerStack []byte, stacks *samplerStacksCache, slot samplerSlotSnap) (matched, exitedFallback bool) {
+	p.activeSamplerWalkers.Add(1)
+	defer p.activeSamplerWalkers.Add(-1)
+	if !p.isSamplerSlotStillActive(slot) {
+		return false, false
+	}
+	if p.preRejectSamplerSlot(gid, parentGID, slot.sGID, slot.sParentGID, slot.sig, slot.panicEpoch, slot.snapSeq) {
+		return false, false
+	}
+	allStacks, allowElidedHook := stacks.ensureForWithInHook(p, slot)
+	rejectFn := func(ancGID uint64) bool {
+		if ancGID == slot.sGID {
+			return false
+		}
+		if p.wasLiveAtOrBeforeSnap(ancGID, slot.snapSeq) {
+			return true
+		}
+		return p.isExitedOrPanickedForEpoch(ancGID, slot.panicEpoch)
+	}
+	elidedOpts := p.samplerAncestorElidedOpts(slot.slot, allowElidedHook)
+	if _, ok, usedFallback := findAncestorCreatorAboveHookOpts(allStacks, callerStack, parentGID, creatorFunc, []byte("invokeAndStorePressure("), func(ancGID uint64) bool {
+		return ancGID == slot.sGID
+	}, rejectFn, elidedOpts); ok {
+		if p.isSamplerSlotStillActive(slot) {
+			return true, usedFallback
+		}
+		return false, false
+	}
+	if parentGID != slot.sGID && slot.sig != 0 && p.activeSamplerSig() == slot.sig && p.isSamplerSlotStillActive(slot) {
+		p.nonDescendantParentGID.Store(parentGID)
+		p.nonDescendantSeq.Store(slot.sig)
+	}
+	return false, false
+}
+
+func (p *pressureState) isDescendantOfSamplerSlot(gid, parentGID uint64, creatorFunc, callerStack []byte, stacks *samplerStacksCache, slot samplerSlotSnap) bool {
+	matched, _ := p.matchDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, stacks, slot)
+	return matched
+}
+
+func (p *pressureState) matchesSlotByTag(gid, parentGID uint64, labelAddr uintptr, slot samplerSlotSnap) bool {
+	inHookSeq := p.samplerInHookSeq(slot.slot, slot.inHookSeq)
+	if inHookSeq == nil {
+		return false
+	}
+	hookSeq := inHookSeq.Load()
+	if hookSeq&1 == 0 {
+		return false
+	}
+	if labelAddr == 0 || slot.slotTagAddr != labelAddr {
+		return false
+	}
+	if slot.sGID != 0 {
+		if !canBeDescendantOf(gid, parentGID, slot.sGID, slot.sParentGID) {
+			return false
+		}
+	} else if slot.slot != samplerSlotPrimary || parentGID == 0 {
+		return false
+	}
+	if p.wasLiveAtOrBeforeSnap(gid, slot.snapSeq) {
+		return false
+	}
+	return p.isSamplerSlotStillActive(slot) && inHookSeq.Load() == hookSeq
+}
+
+func (p *pressureState) matchActiveSamplerSlotByTag(gid, parentGID uint64, labelAddr uintptr, primSlot samplerSlotSnap, hasPrimary bool, fbSlot samplerSlotSnap, hasFallback bool) (samplerSlotSnap, bool) {
+	if hasPrimary && p.matchesSlotByTag(gid, parentGID, labelAddr, primSlot) {
+		return primSlot, true
+	}
+	if hasFallback && p.matchesSlotByTag(gid, parentGID, labelAddr, fbSlot) {
+		return fbSlot, true
+	}
+	if p.overflowSamplingCount.Load() <= 0 {
+		return samplerSlotSnap{}, false
+	}
+	var matched samplerSlotSnap
+	found := false
 	p.overflowSamplingGIDs.Range(func(k, v any) bool {
 		oGID, _ := k.(uint64)
 		info := extractOverflowSamplerInfo(v)
-		if p.isDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, allStacks, allBufPtr, oGID, info.parentGID, 0, info.startPanicEpoch, info.startSnapSeq) {
-			matchedGID = oGID
+		slot := samplerSlotSnap{
+			sGID:           oGID,
+			sParentGID:     info.parentGID,
+			panicEpoch:     info.startPanicEpoch,
+			snapSeq:        info.startSnapSeq,
+			startExitedSeq: info.startExitedSeq,
+			sampleSeq:      info.sampleSeq,
+			slotTagAddr:    info.slotTagAddr,
+			inHookSeq:      info.inHookSeq,
+			slot:           samplerSlotOverflow,
+		}
+		if p.matchesSlotByTag(gid, parentGID, labelAddr, slot) {
+			matched = slot
+			found = true
 			return false
 		}
 		return true
 	})
-	return matchedGID, matchedGID != 0
+	return matched, found
+}
+
+func (p *pressureState) matchOverflowSamplerSlots(gid, parentGID uint64, creatorFunc, callerStack []byte, stacks *samplerStacksCache) (matchedSlot samplerSlotSnap, matched, usedFallback bool, count int) {
+	if p.overflowSamplingCount.Load() <= 0 {
+		return samplerSlotSnap{}, false, false, 0
+	}
+	p.overflowSamplingGIDs.Range(func(k, v any) bool {
+		oGID, _ := k.(uint64)
+		info := extractOverflowSamplerInfo(v)
+		count++
+		slot := samplerSlotSnap{
+			sGID:           oGID,
+			sParentGID:     info.parentGID,
+			panicEpoch:     info.startPanicEpoch,
+			snapSeq:        info.startSnapSeq,
+			startExitedSeq: info.startExitedSeq,
+			sampleSeq:      info.sampleSeq,
+			slotTagAddr:    info.slotTagAddr,
+			inHookSeq:      info.inHookSeq,
+			slot:           samplerSlotOverflow,
+		}
+		if ok, fb := p.matchDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, stacks, slot); ok {
+			if !fb {
+				matchedSlot = slot
+				matched = true
+				usedFallback = false
+				return false
+			}
+			if !matched {
+				matchedSlot = slot
+				matched = true
+				usedFallback = true
+			}
+		}
+		return true
+	})
+	return matchedSlot, matched, usedFallback, count
+}
+
+func (p *pressureState) checkActiveSamplerSlotsStackWalk(gid, parentGID uint64, creatorFunc, callerStack []byte, stacks *samplerStacksCache, primSlot samplerSlotSnap, hasPrimary bool, fbSlot samplerSlotSnap, hasFallback bool) (sampling bool, rootGID uint64, ambiguous bool) {
+	var fallbackSlot samplerSlotSnap
+	hasFallbackMatch := false
+	activeSlotCount := 0
+	if hasPrimary {
+		activeSlotCount++
+		if ok, fb := p.matchDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, stacks, primSlot); ok {
+			if !fb {
+				return true, primSlot.sGID, false
+			}
+			fallbackSlot = primSlot
+			hasFallbackMatch = true
+		}
+	}
+	if hasFallback {
+		activeSlotCount++
+		if ok, fb := p.matchDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, stacks, fbSlot); ok {
+			if !fb {
+				return true, fbSlot.sGID, false
+			}
+			if !hasFallbackMatch {
+				fallbackSlot = fbSlot
+				hasFallbackMatch = true
+			}
+		}
+	}
+	oSlot, oMatched, oFallback, oCount := p.matchOverflowSamplerSlots(gid, parentGID, creatorFunc, callerStack, stacks)
+	activeSlotCount += oCount
+	if oMatched {
+		if !oFallback {
+			return true, oSlot.sGID, false
+		}
+		if !hasFallbackMatch {
+			fallbackSlot = oSlot
+			hasFallbackMatch = true
+		}
+	}
+	if !hasFallbackMatch {
+		return false, 0, false
+	}
+	amb := activeSlotCount > 1 ||
+		p.activeSnapSamplers.Load() > 1 ||
+		p.exitedSamplerSeq.Load() != fallbackSlot.startExitedSeq
+	return true, fallbackSlot.sGID, amb
+}
+
+func (p *pressureState) checkSamplingGoroutineOrChildSlowWithSlot() (sampling bool, rootGID, parentGID uint64, matchedSlot int, ambiguous bool) {
+	if !p.hasActiveSampler() {
+		return false, 0, 0, 0, false
+	}
+	p.activeSamplerWalkers.Add(1)
+	defer p.activeSamplerWalkers.Add(-1)
+	gid, parentGID, creatorFunc, callerStack, callerBufPtr, stacks := p.inspectCurrentAndResolvePrimary()
+	defer releaseCurrentGoroutineStack(callerBufPtr)
+	defer stacks.release()
+	if slot, ok := p.resolveActiveSamplerSlot(gid); ok {
+		return true, gid, parentGID, slot, false
+	}
+	sig := p.activeSamplerSig()
+	primSlot, hasPrimary := p.loadPrimarySlotSnap(sig)
+	fbSlot, hasFallback := p.loadFallbackSlotSnap()
+	if callerLabel := runtimeGetProfLabel(); callerLabel != nil && p.isSamplerRingTag(callerLabel) {
+		if matched, ok := p.matchActiveSamplerSlotByTag(gid, parentGID, uintptr(callerLabel), primSlot, hasPrimary, fbSlot, hasFallback); ok {
+			return true, matched.sGID, parentGID, matched.slot, false
+		}
+		return false, gid, parentGID, 0, false
+	}
+	if !p.canBeDescendantOfActiveSampler(gid, parentGID) {
+		return false, gid, parentGID, 0, false
+	}
+	if isSampling, rGID, amb := p.checkActiveSamplerSlotsStackWalk(gid, parentGID, creatorFunc, callerStack, &stacks, primSlot, hasPrimary, fbSlot, hasFallback); isSampling {
+		slot, _ := p.resolveActiveSamplerSlot(rGID)
+		return true, rGID, parentGID, slot, amb
+	}
+	return false, gid, parentGID, 0, false
+}
+
+func (p *pressureState) checkSamplingGoroutineOrChildSlowDetailed() (bool, uint64, uint64, bool) {
+	sampling, rootGID, parentGID, _, ambiguous := p.checkSamplingGoroutineOrChildSlowWithSlot()
+	return sampling, rootGID, parentGID, ambiguous
 }
 
 func (p *pressureState) checkSamplingGoroutineOrChildSlow() (bool, uint64, uint64) {
-	if !p.hasActiveSampler() {
-		return false, 0, 0
-	}
-	gid, parentGID, creatorFunc, callerStack, callerBufPtr, allStacks, allBufPtr := p.inspectCurrentAndResolvePrimary()
-	defer releaseCurrentGoroutineStack(callerBufPtr)
-	defer func() { releaseAllGoroutineStacks(allBufPtr) }()
-	if p.isCurrentGoroutineSampling(gid) {
-		return true, gid, parentGID
-	}
-	if !p.canBeDescendantOfActiveSampler(gid, parentGID) {
-		return false, gid, parentGID
-	}
-	sig := p.activeSamplerSig()
-	if sGID := p.samplingGID.Load(); sGID != 0 {
-		if p.isDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, &allStacks, &allBufPtr, sGID, p.samplingParentGID.Load(), sig, p.primaryStartPanicEpoch.Load(), p.primaryStartSnapSeq.Load()) {
-			return true, sGID, parentGID
-		}
-	}
-	if fGID := p.fallbackGID.Load(); fGID != 0 {
-		if p.isDescendantOfSamplerSlot(gid, parentGID, creatorFunc, callerStack, &allStacks, &allBufPtr, fGID, p.fallbackParentGID.Load(), 0, p.fallbackStartPanicEpoch.Load(), p.fallbackStartSnapSeq.Load()) {
-			return true, fGID, parentGID
-		}
-	}
-	if oGID, ok := p.checkOverflowSamplerSlots(gid, parentGID, creatorFunc, callerStack, &allStacks, &allBufPtr); ok {
-		return true, oGID, parentGID
-	}
-	return false, gid, parentGID
-}
-
-func (p *pressureState) checkSamplingGoroutineOrChild() (sampling bool, rootGID, parentGID uint64) {
-	coord := p.coord()
-	if coord.options.hasCustomPressureFunc && coord.hasActiveSampler() {
-		return coord.checkSamplingGoroutineOrChildSlow()
-	}
-	return
+	sampling, rootGID, parentGID, _ := p.checkSamplingGoroutineOrChildSlowDetailed()
+	return sampling, rootGID, parentGID
 }
 
 func (p *pressureState) isSamplingGoroutine() bool {
@@ -2674,58 +4767,59 @@ func (p *pressureState) isSamplingGoroutineActiveSlow() bool {
 	return sampling
 }
 
-func (p *pressureState) storeReentrantGID(gid uint64) {
-	if _, loaded := p.reentrantReclaimGIDs.LoadOrStore(gid, struct{}{}); !loaded {
-		p.reentrantReclaimCount.Add(1)
+func (p *pressureState) resolveActiveSamplerSlot(gid uint64) (int, bool) {
+	if gid == 0 {
+		return 0, false
+	}
+	switch {
+	case p.samplingGID.Load() == gid:
+		return samplerSlotPrimary, true
+	case p.fallbackGID.Load() == gid:
+		return samplerSlotFallback, true
+	case p.hasOverflowSamplingGID(gid):
+		return samplerSlotOverflow, true
+	default:
+		return 0, false
 	}
 }
 
-func (p *pressureState) recordChildSamplerReclaimOn(coord *pressureState) {
-	p.lastReentrantGID.Store(0)
-	if coord.samplingPressure.Load() {
-		p.samplingReentrantReclaim.Store(true)
+func (p *pressureState) incrementReentrantOverflowGID(gid uint64) {
+	if v, ok := p.reentrantReclaimGIDs.Load(gid); ok {
+		cnt, _ := v.(uint64)
+		p.reentrantReclaimGIDs.Store(gid, cnt+1)
+		return
 	}
-	if coord.fallbackSampling.Load() {
+	p.reentrantReclaimGIDs.Store(gid, uint64(1))
+	p.reentrantReclaimCount.Add(1)
+}
+
+func (p *pressureState) recordReentrantReclaimSlotLocked(gid uint64, slot int) {
+	switch slot {
+	case samplerSlotPrimary:
+		p.samplingReentrantReclaimCount.Add(1)
+	case samplerSlotFallback:
+		p.fallbackReentrantReclaimCount.Add(1)
 		p.fallbackReentrantReclaim.Store(true)
-	}
-	if coord.overflowSamplingCount.Load() > 0 {
-		coord.overflowSamplingGIDs.Range(func(k, _ any) bool {
-			if oGID, ok := k.(uint64); ok && oGID != 0 {
-				p.storeReentrantGID(oGID)
-			}
-			return true
-		})
+	default:
+		p.incrementReentrantOverflowGID(gid)
 	}
 }
 
 func (p *pressureState) recordReentrantReclaimGIDOn(coord *pressureState, gid uint64) bool {
-	switch {
-	case gid == 0:
-		if !coord.hasActiveSampler() {
-			return false
-		}
-		p.recordChildSamplerReclaimOn(coord)
-		return true
-	case coord.samplingGID.Load() == gid:
-		p.samplingReentrantReclaim.Store(true)
-		return true
-	case coord.fallbackGID.Load() == gid:
-		p.fallbackReentrantReclaim.Store(true)
-		return true
-	case coord.hasOverflowSamplingGID(gid):
-		p.storeReentrantGID(gid)
-		return true
-	default:
+	slot, ok := coord.resolveActiveSamplerSlot(gid)
+	if !ok {
 		return false
 	}
+	p.recordReentrantReclaimSlotLocked(gid, slot)
+	return true
 }
 
 func (p *pressureState) clearAllReentrantReclaims() {
-	if p.lastReentrantGID.Load() != 0 {
-		p.lastReentrantGID.Store(0)
+	if p.samplingReentrantReclaimCount.Load() != 0 {
+		p.samplingReentrantReclaimCount.Store(0)
 	}
-	if p.samplingReentrantReclaim.Load() {
-		p.samplingReentrantReclaim.Store(false)
+	if p.fallbackReentrantReclaimCount.Load() != 0 {
+		p.fallbackReentrantReclaimCount.Store(0)
 	}
 	if p.fallbackReentrantReclaim.Load() {
 		p.fallbackReentrantReclaim.Store(false)
@@ -2740,21 +4834,32 @@ func (p *pressureState) clearAllReentrantReclaims() {
 	}
 }
 
-func (p *pressureState) clearReentrantSlot(gid uint64, slot int) bool {
+func (p *pressureState) takeReentrantReclaimCount(gid uint64, slot int) uint64 {
 	switch slot {
 	case samplerSlotPrimary:
-		return p.samplingReentrantReclaim.Load() && p.samplingReentrantReclaim.Swap(false)
+		if p.samplingReentrantReclaimCount.Load() == 0 {
+			return 0
+		}
+		return p.samplingReentrantReclaimCount.Swap(0)
 	case samplerSlotFallback:
-		return p.fallbackReentrantReclaim.Load() && p.fallbackReentrantReclaim.Swap(false)
+		if p.fallbackReentrantReclaim.Load() {
+			p.fallbackReentrantReclaim.Store(false)
+		}
+		if p.fallbackReentrantReclaimCount.Load() == 0 {
+			return 0
+		}
+		return p.fallbackReentrantReclaimCount.Swap(0)
 	default:
 		if gid == 0 || p.reentrantReclaimCount.Load() <= 0 {
-			return false
+			return 0
 		}
-		_, reentrant := p.reentrantReclaimGIDs.LoadAndDelete(gid)
-		if reentrant {
-			p.reentrantReclaimCount.Add(-1)
+		v, loaded := p.reentrantReclaimGIDs.LoadAndDelete(gid)
+		if !loaded {
+			return 0
 		}
-		return reentrant
+		p.reentrantReclaimCount.Add(-1)
+		cnt, _ := v.(uint64)
+		return cnt
 	}
 }
 
@@ -2764,9 +4869,45 @@ func (p *pressureState) clearChildShardsReentrantSlot(excludeShard *pressureStat
 	}
 	for _, s := range p.childShards {
 		if s != excludeShard {
-			s.clearReentrantSlot(gid, slot)
+			_ = s.takeReentrantReclaimCount(gid, slot)
 		}
 	}
+}
+
+func (p *pressureState) hasPendingSlotCount(gid uint64, slot int) bool {
+	switch slot {
+	case samplerSlotPrimary:
+		return p.samplingReentrantReclaimCount.Load() != 0
+	case samplerSlotFallback:
+		return p.fallbackReentrantReclaimCount.Load() != 0 || p.fallbackReentrantReclaim.Load()
+	default:
+		return gid != 0 && p.reentrantReclaimCount.Load() > 0
+	}
+}
+
+func (p *pressureState) hasPendingReentrantSlot(gid uint64, slot int) bool {
+	if p.hasPendingSlotCount(gid, slot) {
+		return true
+	}
+	if len(p.childShards) == 0 || !p.anyShardReentrantReclaim.Load() {
+		return false
+	}
+	for _, s := range p.childShards {
+		if s.hasPendingSlotCount(gid, slot) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *pressureState) clearReentrantSlotOnEntry(gid uint64, slot int) {
+	if !p.hasPendingReentrantSlot(gid, slot) {
+		return
+	}
+	p.pressureWriteMu.Lock()
+	_ = p.takeReentrantReclaimCount(gid, slot)
+	p.clearChildShardsReentrantSlot(nil, gid, slot)
+	p.pressureWriteMu.Unlock()
 }
 
 // markReclaimedLocked invalidates cached pre-reclamation pressure and increments reclaimEpoch.
@@ -2793,15 +4934,24 @@ func (p *pressureState) invalidateCachedFieldsOnReclaimLocked() {
 
 func (p *pressureState) markReclaimedFromShard(shard *pressureState) {
 	p.pressureWriteMu.Lock()
-	var sampling bool
+	var sampling, ambiguous bool
 	var gid uint64
+	var slot int
 	if p.options.hasCustomPressureFunc && p.hasActiveSampler() {
-		sampling, gid = p.checkSamplingGoroutine()
+		sampling, gid, slot, ambiguous = p.checkSamplingGoroutineWithSlot()
 	}
-	if sampling && p.recordReentrantReclaimGIDOn(p, gid) {
-		p.lastReentrantGID.Store(gid)
+	if sampling && !ambiguous {
+		if gid != 0 {
+			slot, sampling = p.resolveActiveSamplerSlot(gid)
+		} else {
+			sampling = slot == samplerSlotPrimary && p.samplingActive.Load()
+		}
 	} else {
 		sampling = false
+	}
+	if sampling {
+		p.recordReentrantReclaimSlotLocked(gid, slot)
+	} else {
 		p.clearAllReentrantReclaims()
 	}
 	p.invalidateCachedFieldsOnReclaimLocked()
@@ -2809,8 +4959,7 @@ func (p *pressureState) markReclaimedFromShard(shard *pressureState) {
 		shard.reclaimEpoch.Add(1)
 		if sampling {
 			p.anyShardReentrantReclaim.Store(true)
-			shard.lastReentrantGID.Store(gid)
-			_ = shard.recordReentrantReclaimGIDOn(p, gid)
+			shard.recordReentrantReclaimSlotLocked(gid, slot)
 		} else {
 			shard.clearAllReentrantReclaims()
 			shard.externalReclaimEpoch.Add(1)
@@ -3106,6 +5255,27 @@ func (p *pressureState) advanceLockRetryBudgetLocked(sampledShardEpoch uint64, s
 	return *sameShardRetries <= 2 && *crossShardRetries <= 4
 }
 
+func (p *pressureState) adoptNewerLowPressureLastSampledLocked(s pressureSample) (float64, uint64, uint64, uint64, bool) {
+	if s.val >= p.options.CompactionThreshold {
+		return 0, 0, 0, 0, false
+	}
+	coord := p.coord()
+	if coord.externalReclaimEpoch.Load() != s.extEpoch {
+		return 0, 0, 0, 0, false
+	}
+	coord.pressureWriteMu.Lock()
+	defer coord.pressureWriteMu.Unlock()
+	if coord.reclaimEpoch.Load() != s.epoch || coord.externalReclaimEpoch.Load() != s.extEpoch || !coord.canFastForwardLowPressureEpochLocked(s.val) {
+		return 0, 0, 0, 0, false
+	}
+	seq := coord.lastSampledSeq.Load()
+	lastVal := math.Float64frombits(coord.lastSampledPressureBits.Load())
+	if seq <= s.invokeSeq || seq < p.sampledPressureSeq || seq < coord.cachedPressureSeq.Load() || lastVal >= p.options.CompactionThreshold {
+		return 0, 0, 0, 0, false
+	}
+	return lastVal, coord.belowTier1Epoch.Load(), coord.belowTier2Epoch.Load(), seq, true
+}
+
 func (p *pressureState) resolveLockLoopStepLocked(s pressureSample, sameShardRetries, crossShardRetries *int) (pressureSample, bool) {
 	coord := p.coord()
 	if s.epoch != coord.reclaimEpoch.Load() {
@@ -3116,6 +5286,13 @@ func (p *pressureState) resolveLockLoopStepLocked(s pressureSample, sameShardRet
 			return s, false
 		}
 		if val, belowTier1, belowTier2, seq, ok := p.adoptNewerCachedSampleLocked(s.invokeSeq); ok {
+			s.val = val
+			s.belowTier1 = belowTier1
+			s.belowTier2 = belowTier2
+			s.invokeSeq = seq
+			return s, false
+		}
+		if val, belowTier1, belowTier2, seq, ok := p.adoptNewerLowPressureLastSampledLocked(s); ok {
 			s.val = val
 			s.belowTier1 = belowTier1
 			s.belowTier2 = belowTier2
@@ -3434,20 +5611,20 @@ func (p *pressureState) canFastForwardLowPressureEpochLocked(val float64) bool {
 		math.Float64frombits(p.cachedPressureBits.Load()) < p.options.CompactionThreshold
 }
 
-func (p *pressureState) isSoleReentrantReclaimerLocked(reentrant, noPeerPanic bool, resolvedGID uint64) bool {
-	if !reentrant || !noPeerPanic {
-		return false
-	}
-	lastGID := p.lastReentrantGID.Load()
-	return lastGID == 0 || lastGID == resolvedGID
+func isSoleReentrantReclaimer(selfCount, curEpoch, startEpoch uint64, noPeerPanic bool) bool {
+	return noPeerPanic && curEpoch > startEpoch && selfCount == curEpoch-startEpoch
 }
 
-func (p *pressureState) resolveTargetShardEpochLocked(targetShard *pressureState, shardEpoch, shardExtEpoch uint64, shardReentrant, noPeerPanic bool, resolvedGID uint64, val float64) uint64 {
-	if targetShard == p || targetShard.reclaimEpoch.Load() == shardEpoch || targetShard.externalReclaimEpoch.Load() != shardExtEpoch {
+func (p *pressureState) resolveTargetShardEpochLocked(targetShard *pressureState, shardEpoch, shardExtEpoch, shardSelfCount uint64, noPeerPanic bool, val float64) uint64 {
+	if targetShard == p {
 		return shardEpoch
 	}
-	if targetShard.isSoleReentrantReclaimerLocked(shardReentrant, noPeerPanic, resolvedGID) || p.canFastForwardLowPressureEpochLocked(val) {
-		return targetShard.reclaimEpoch.Load()
+	curShardEpoch := targetShard.reclaimEpoch.Load()
+	if curShardEpoch == shardEpoch || targetShard.externalReclaimEpoch.Load() != shardExtEpoch {
+		return shardEpoch
+	}
+	if isSoleReentrantReclaimer(shardSelfCount, curShardEpoch, shardEpoch, noPeerPanic) || p.canFastForwardLowPressureEpochLocked(val) {
+		return curShardEpoch
 	}
 	return shardEpoch
 }
@@ -3459,17 +5636,16 @@ func (p *pressureState) resolveSampleEpochsLocked(targetShard *pressureState, sh
 		return epoch, shardEpoch, allowStore
 	}
 
-	reentrant := p.clearReentrantSlot(gid, slot)
-	shardReentrant := targetShard != p && targetShard.clearReentrantSlot(gid, slot)
-	p.clearChildShardsReentrantSlot(targetShard, gid, slot)
-	resolvedGID := gid
-	if resolvedGID == 0 && slot == samplerSlotPrimary {
-		resolvedGID = p.samplingGID.Load()
+	selfCount := p.takeReentrantReclaimCount(gid, slot)
+	var shardSelfCount uint64
+	if targetShard != p {
+		shardSelfCount = targetShard.takeReentrantReclaimCount(gid, slot)
 	}
+	p.clearChildShardsReentrantSlot(targetShard, gid, slot)
 
 	if !allowStore && p.externalReclaimEpoch.Load() == extEpoch {
 		switch {
-		case p.isSoleReentrantReclaimerLocked(reentrant, noPeerPanic, resolvedGID):
+		case isSoleReentrantReclaimer(selfCount, curEpoch, epoch, noPeerPanic):
 			epoch = curEpoch
 			shardEpoch = targetShard.reclaimEpoch.Load()
 			allowStore = true
@@ -3478,7 +5654,7 @@ func (p *pressureState) resolveSampleEpochsLocked(targetShard *pressureState, sh
 			shardEpoch = targetShard.reclaimEpoch.Load()
 		}
 	}
-	shardEpoch = p.resolveTargetShardEpochLocked(targetShard, shardEpoch, shardExtEpoch, shardReentrant, noPeerPanic, resolvedGID, val)
+	shardEpoch = p.resolveTargetShardEpochLocked(targetShard, shardEpoch, shardExtEpoch, shardSelfCount, noPeerPanic, val)
 	return epoch, shardEpoch, allowStore
 }
 
@@ -3519,20 +5695,24 @@ func (p *pressureState) decideSampleStoreLocked(originalEpoch, epoch, curEpoch, 
 }
 
 func (p *pressureState) finishFastPrimaryLocked() {
+	endSampleSeq(&p.primarySampleSeq)
+	p.primarySlotTag.Store(0)
 	exitingGID := p.resolveExitingPrimaryGID(0, true)
 	p.recordExitedSamplerGID(exitingGID)
 	p.samplingActive.Store(false)
 	p.clearActiveFastPrimaryTag()
+	var lateGID uint64
 	if p.samplingContended.Load() || p.samplingGID.Load() != 0 {
 		p.samplingResolveMu.Lock()
-		if lateGID := p.samplingGID.Load(); lateGID != 0 && lateGID != exitingGID {
-			p.recordExitedSamplerGID(lateGID)
-		}
+		lateGID = p.samplingGID.Load()
 		p.samplingGID.Store(0)
 		p.samplingParentGID.Store(0)
 		p.nonDescendantSeq.Store(0)
 		p.samplingContended.Store(false)
 		p.samplingResolveMu.Unlock()
+	}
+	if lateGID != 0 && lateGID != exitingGID {
+		p.recordExitedSamplerGID(lateGID)
 	}
 	p.samplingPressure.Store(false)
 }
@@ -3586,21 +5766,65 @@ func (p *pressureState) sanitizePressureValue(val float64) float64 {
 	return val
 }
 
+func (p *pressureState) samplerInHookSeq(slot int, overflowInHook *atomic.Uint64) *atomic.Uint64 {
+	switch slot {
+	case samplerSlotPrimary:
+		return &p.primaryInHookSeq
+	case samplerSlotFallback:
+		return &p.fallbackInHookSeq
+	default:
+		return overflowInHook
+	}
+}
+
+func (p *pressureState) beginSamplerInHook(slot int, overflowInHook *atomic.Uint64) {
+	if seq := p.samplerInHookSeq(slot, overflowInHook); seq != nil {
+		beginSampleSeq(seq)
+	}
+}
+
+func (p *pressureState) endSamplerInHook(slot int, overflowInHook *atomic.Uint64) {
+	if seq := p.samplerInHookSeq(slot, overflowInHook); seq != nil {
+		endSampleSeq(seq)
+	}
+}
+
+func (p *pressureState) prepareFastPrimarySamplerGID() bool {
+	if fastGID, fastParent, ok := currentGoidAndParentFast(); ok {
+		if fastGID != p.primaryFastSamplerGIDVal {
+			p.primaryFastSamplerParentGID.Store(fastParent)
+			p.primaryFastSamplerGID.Store(fastGID)
+			p.primaryFastSamplerGIDVal = fastGID
+		}
+		return true
+	}
+	if p.primaryFastSamplerGIDVal != 0 {
+		p.primaryFastSamplerGID.Store(0)
+		p.primaryFastSamplerGIDVal = 0
+	}
+	return !hasDeepLogicalOuterStack()
+}
+
 //go:noinline
-func (p *pressureState) invokeAndStorePressure(targetShard *pressureState, gid uint64, slot int, fastPrimary bool, tag uint32) pressureSample {
+func (p *pressureState) invokeAndStorePressure(targetShard *pressureState, gid uint64, slot int, fastPrimary bool, tag uint32, tagState samplerTagState, startPanicEpoch uint64, overflowInHook *atomic.Uint64) pressureSample {
 	completed := false
 	releasedPrimary := false
-	prePanicEpoch := p.panickedSamplerEpoch.Load()
 	if p.options.hasCustomPressureFunc {
-		p.clearReentrantSlot(gid, slot)
-		p.clearChildShardsReentrantSlot(nil, gid, slot)
+		p.clearReentrantSlotOnEntry(gid, slot)
 		defer func() {
+			if !completed {
+				p.endSamplerInHook(slot, overflowInHook)
+			}
+			if !tagState.restored {
+				p.finishSamplerSlotTag(gid, slot, &tagState, false)
+			}
 			if !completed {
 				p.recordAbnormalSamplerExit(gid, slot)
 			}
 			if fastPrimary && !releasedPrimary {
 				p.releasePrimarySamplerSlot(gid, true, completed)
 			}
+			runtime.KeepAlive(tagState.heldTag)
 		}()
 	}
 	shardExtEpoch := targetShard.externalReclaimEpoch.Load()
@@ -3610,18 +5834,28 @@ func (p *pressureState) invokeAndStorePressure(targetShard *pressureState, gid u
 	preBelowTier1 := p.belowTier1Epoch.Load()
 	preBelowTier2 := p.belowTier2Epoch.Load()
 	invokeSeq := p.pressureInvokeSeq.Add(1)
+	if p.options.hasCustomPressureFunc {
+		p.beginSamplerInHook(slot, overflowInHook)
+	}
 	var val float64
 	if fastPrimary {
 		val = p.dispatchFastPrimaryPressure(tag)
 	} else {
 		val = p.options.PressureFunc()
 	}
+	if p.options.hasCustomPressureFunc {
+		p.endSamplerInHook(slot, overflowInHook)
+	}
 	completed = true
+	if p.options.hasCustomPressureFunc {
+		p.finishSamplerSlotTag(gid, slot, &tagState, true)
+	}
 	val = p.sanitizePressureValue(val)
-	noPeerPanic := p.panickedSamplerEpoch.Load() == prePanicEpoch
+	noPeerPanic := p.panickedSamplerEpoch.Load() == startPanicEpoch
 	var belowTier1, belowTier2 uint64
 	epoch, shardEpoch, belowTier1, belowTier2, invokeSeq, val = p.storeSampledPressureWithSeq(targetShard, shardEpoch, shardExtEpoch, epoch, extEpoch, preBelowTier1, preBelowTier2, invokeSeq, val, gid, slot, noPeerPanic, fastPrimary)
 	releasedPrimary = fastPrimary
+	runtime.KeepAlive(tagState.heldTag)
 	return pressureSample{
 		epoch:         epoch,
 		shardEpoch:    shardEpoch,
@@ -3717,13 +5951,19 @@ func (p *pressureState) resolveExitingPrimaryGID(gid uint64, completed bool) uin
 
 func (p *pressureState) releasePrimarySamplerSlot(gid uint64, fastPrimary, completed bool) {
 	p.pressureWriteMu.Lock()
+	endSampleSeq(&p.primarySampleSeq)
+	p.primarySlotTag.Store(0)
 	exitingGID := p.resolveExitingPrimaryGID(gid, completed)
 	p.recordExitedSamplerGID(exitingGID)
-	p.clearReentrantSlot(exitingGID, samplerSlotPrimary)
+	_ = p.takeReentrantReclaimCount(exitingGID, samplerSlotPrimary)
 	p.clearChildShardsReentrantSlot(nil, exitingGID, samplerSlotPrimary)
 	p.samplingActive.Store(false)
 	if fastPrimary {
-		p.clearActiveFastPrimaryTag()
+		if !completed {
+			p.taintActiveFastPrimaryTag(exitingGID)
+		} else {
+			p.clearActiveFastPrimaryTag()
+		}
 	}
 	if !fastPrimary || p.samplingContended.Load() || p.samplingGID.Load() != 0 {
 		p.samplingResolveMu.Lock()
@@ -3737,135 +5977,207 @@ func (p *pressureState) releasePrimarySamplerSlot(gid uint64, fastPrimary, compl
 	p.pressureWriteMu.Unlock()
 }
 
-func (p *pressureState) prepareSamplerLineage(canPrune bool) (uint64, uint64) {
-	return p.panickedSamplerEpoch.Load(), p.observePreHookLiveGIDsWithSample(canPrune, false, true, nil)
+func (p *pressureState) prepareSamplerLineageWithSample(canPrune bool, sampleBuf *[1]metrics.Sample) (panicEpoch, startExitedSeq, snapSeq, snapG uint64) {
+	panicEpoch = p.panickedSamplerEpoch.Load()
+	startExitedSeq = p.exitedSamplerSeq.Load()
+	snapSeq, snapG = p.observePreHookLiveGIDsWithSample(canPrune, false, true, sampleBuf)
+	return panicEpoch, startExitedSeq, snapSeq, snapG
+}
+
+func (p *pressureState) prepareSamplerLineage(canPrune bool) (panicEpoch, startExitedSeq, snapSeq uint64) {
+	panicEpoch, startExitedSeq, snapSeq, _ = p.prepareSamplerLineageWithSample(canPrune, nil)
+	return panicEpoch, startExitedSeq, snapSeq
 }
 
 func (p *pressureState) canSkipPrimaryPreHookProbe() bool {
 	if p.primaryStartSnapSeq.Load() == 0 || p.fallbackSampling.Load() || p.overflowSamplingCount.Load() > 0 {
 		return false
 	}
-	sum, ok := currentGoroutinesCreatedFast()
-	return ok && sum == p.primarySnapGoidSum &&
-		p.primaryStartSnapSeq.Load() == p.preHookSnapSeq.Load() && !p.preHookPruning.Load()
+	if p.preHookPruning.Load() || p.primaryStartSnapSeq.Load() != p.preHookSnapSeq.Load() {
+		return false
+	}
+	return matchesGoidFastSnap(&p.primaryGoidSnap)
 }
 
-func (p *pressureState) preparePrimarySamplerLineage(canPrune bool) {
+func (p *pressureState) trySkipPrimaryQuiescentSnap(fastSnap goidFastSnap, fastOK bool) bool {
+	if !fastOK || p.primaryStartSnapSeq.Load() == 0 || !fastSnap.matchesQuiescent(&p.primaryGoidSnap) {
+		return false
+	}
+	p.preHookSnapWaiters.Add(-1)
+	if !p.preHookPruning.Load() &&
+		p.primaryStartSnapSeq.Load() == p.preHookSnapSeq.Load() &&
+		!p.fallbackSampling.Load() && p.overflowSamplingCount.Load() == 0 {
+		p.primaryGoidSnap = fastSnap
+		return true
+	}
+	p.preHookSnapWaiters.Add(1)
+	return false
+}
+
+func (p *pressureState) preparePrimarySamplerLineage(canPrune bool) uint64 {
 	panicEpoch := p.panickedSamplerEpoch.Load()
 	if p.primaryStartPanicEpoch.Load() != panicEpoch {
 		p.primaryStartPanicEpoch.Store(panicEpoch)
 	}
-	if p.canSkipPrimaryPreHookProbe() {
-		p.activeSnapSamplers.Add(1)
-		if p.primaryStartSnapSeq.Load() == p.preHookSnapSeq.Load() && !p.preHookPruning.Load() {
-			return
-		}
-		p.activeSnapSamplers.Add(-1)
+	if curExited := p.exitedSamplerSeq.Load(); p.primaryStartExitedSeq.Load() != curExited {
+		p.primaryStartExitedSeq.Store(curExited)
 	}
-	snapSeq := p.observePreHookLiveGIDsWithSample(canPrune, false, true, &p.primaryGCreatedSample)
+	if p.canSkipPrimaryPreHookProbe() {
+		return panicEpoch
+	}
+	p.preHookSnapWaiters.Add(1)
+	fastSnap, fastOK := captureQuiescentGoidFastSnap(&p.primaryGoidSnap)
+	if p.trySkipPrimaryQuiescentSnap(fastSnap, fastOK) {
+		return panicEpoch
+	}
+	snapSeq, snapG := p.observePreHookLiveGIDsWithWaiter(canPrune, false, true, &p.primaryGCreatedSample)
 	if p.primaryStartSnapSeq.Load() != snapSeq {
 		p.primaryStartSnapSeq.Store(snapSeq)
 	}
-	if snap, ok := captureGoidFastSnap(); ok {
-		p.primarySnapGoidSum = snap.goidSum
+	p.primarySnapGCreated = snapG
+	if fastOK {
+		p.primaryGoidSnap = fastSnap
 	} else {
-		p.primarySnapGoidSum = math.MaxUint64
+		p.primaryGoidSnap.clear()
 	}
+	return panicEpoch
 }
 
 //go:noinline
 func (p *pressureState) sampleWithSlot(targetShard *pressureState, gid, parentGID uint64, canPrune bool) pressureSample {
 	if !p.options.hasCustomPressureFunc {
 		defer p.samplingPressure.Store(false)
-		return p.invokeAndStorePressure(targetShard, 0, samplerSlotPrimary, false, 0)
+		return p.invokeAndStorePressure(targetShard, 0, samplerSlotPrimary, false, 0, samplerTagState{}, 0, nil)
 	}
-	p.preparePrimarySamplerLineage(canPrune)
+	p.activeSnapSamplers.Add(1)
 	defer p.activeSnapSamplers.Add(-1)
-	if gid == 0 {
+	startPanicEpoch := p.preparePrimarySamplerLineage(canPrune)
+	tagState := p.enterSamplerSlotTag(samplerSlotPrimary)
+	p.primarySlotTag.Store(uintptr(tagState.heldTag))
+	if gid == 0 && tagState.heldTag != nil && p.prepareFastPrimarySamplerGID() {
 		if slot := p.primaryFastSlot; slot != nil && slot.CompareAndSwap(p.primaryFastIdle, p.primaryFastIdle|1) {
+			beginSampleSeq(&p.primarySampleSeq)
 			p.samplingActive.Store(true)
-			return p.invokeAndStorePressure(targetShard, 0, samplerSlotPrimary, true, p.primaryFastTag)
+			s := p.invokeAndStorePressure(targetShard, 0, samplerSlotPrimary, true, p.primaryFastTag, tagState, startPanicEpoch, nil)
+			runtime.KeepAlive(tagState.heldTag)
+			return s
 		}
 		if tag, ok := p.claimFastPrimaryTagSlow(); ok {
+			beginSampleSeq(&p.primarySampleSeq)
 			p.samplingActive.Store(true)
-			return p.invokeAndStorePressure(targetShard, 0, samplerSlotPrimary, true, tag)
+			s := p.invokeAndStorePressure(targetShard, 0, samplerSlotPrimary, true, tag, tagState, startPanicEpoch, nil)
+			runtime.KeepAlive(tagState.heldTag)
+			return s
 		}
 	}
 	gid, parentGID = p.ensureSamplingGID(gid, parentGID)
 	p.samplingResolveMu.Lock()
 	p.samplingParentGID.Store(parentGID)
 	p.samplingGID.Store(gid)
+	beginSampleSeq(&p.primarySampleSeq)
 	p.samplingActive.Store(true)
 	p.samplingResolveMu.Unlock()
 	completed := false
 	defer func() {
 		p.releasePrimarySamplerSlot(gid, false, completed)
+		runtime.KeepAlive(tagState.heldTag)
 	}()
-	s := p.invokeAndStorePressure(targetShard, gid, samplerSlotPrimary, false, 0)
+	s := p.invokeAndStorePressure(targetShard, gid, samplerSlotPrimary, false, 0, tagState, startPanicEpoch, nil)
 	completed = true
 	return s
 }
 
 //go:noinline
 func (p *pressureState) sampleWithFallbackSlot(targetShard *pressureState, gid, parentGID uint64) pressureSample {
+	var tagState samplerTagState
+	var startPanicEpoch uint64
 	if p.options.hasCustomPressureFunc {
 		gid, parentGID = p.ensureSamplingGID(gid, parentGID)
-		panicEpoch, snapSeq := p.prepareSamplerLineage(true)
+		var registeredGID uint64
+		acquiredSnap := false
 		defer func() {
 			p.pressureWriteMu.Lock()
-			p.recordExitedSamplerGID(gid)
-			p.clearReentrantSlot(gid, samplerSlotFallback)
-			p.clearChildShardsReentrantSlot(nil, gid, samplerSlotFallback)
+			endSampleSeq(&p.fallbackSampleSeq)
+			p.fallbackSlotTag.Store(0)
+			p.recordExitedSamplerGID(registeredGID)
+			_ = p.takeReentrantReclaimCount(registeredGID, samplerSlotFallback)
+			p.clearChildShardsReentrantSlot(nil, registeredGID, samplerSlotFallback)
 			p.fallbackGID.Store(0)
 			p.fallbackParentGID.Store(0)
 			p.fallbackSampling.Store(false)
-			p.activeSnapSamplers.Add(-1)
+			if acquiredSnap {
+				p.activeSnapSamplers.Add(-1)
+			}
 			p.pressureWriteMu.Unlock()
+			runtime.KeepAlive(tagState.heldTag)
 		}()
-		p.fallbackStartPanicEpoch.Store(panicEpoch)
+		p.activeSnapSamplers.Add(1)
+		acquiredSnap = true
+		var startExitedSeq, snapSeq, snapG uint64
+		startPanicEpoch, startExitedSeq, snapSeq, snapG = p.prepareSamplerLineageWithSample(true, &p.fallbackGCreatedSample)
+		p.fallbackSnapGCreated = snapG
+		tagState = p.enterSamplerSlotTag(samplerSlotFallback)
+		p.fallbackStartPanicEpoch.Store(startPanicEpoch)
 		p.fallbackStartSnapSeq.Store(snapSeq)
+		p.fallbackStartExitedSeq.Store(startExitedSeq)
+		p.fallbackSlotTag.Store(uintptr(tagState.heldTag))
 		p.fallbackParentGID.Store(parentGID)
 		p.fallbackGID.Store(gid)
+		registeredGID = gid
+		beginSampleSeq(&p.fallbackSampleSeq)
 	} else {
 		defer p.fallbackSampling.Store(false)
 	}
-	return p.invokeAndStorePressure(targetShard, gid, samplerSlotFallback, false, 0)
+	return p.invokeAndStorePressure(targetShard, gid, samplerSlotFallback, false, 0, tagState, startPanicEpoch, nil)
 }
 
 func (p *pressureState) sampleWithOverflowSlot(targetShard *pressureState, gid, parentGID uint64) pressureSample {
 	p.overflowSamplingCount.Add(1)
 	var storedGID uint64
+	var tagState samplerTagState
+	var startPanicEpoch uint64
+	var overflowInHook *atomic.Uint64
 	acquiredSnap := false
 	defer func() {
 		if p.options.hasCustomPressureFunc {
 			p.pressureWriteMu.Lock()
-			p.recordExitedSamplerGID(storedGID)
 			if storedGID != 0 {
 				p.overflowSamplingGIDs.Delete(storedGID)
 			}
+			p.recordExitedSamplerGID(storedGID)
 			p.overflowSamplingCount.Add(-1)
 			if acquiredSnap {
 				p.activeSnapSamplers.Add(-1)
 			}
-			p.clearReentrantSlot(storedGID, samplerSlotOverflow)
+			_ = p.takeReentrantReclaimCount(storedGID, samplerSlotOverflow)
 			p.clearChildShardsReentrantSlot(nil, storedGID, samplerSlotOverflow)
 			p.pressureWriteMu.Unlock()
+			runtime.KeepAlive(tagState.heldTag)
 			return
 		}
 		p.overflowSamplingCount.Add(-1)
 	}()
 	if p.options.hasCustomPressureFunc {
 		gid, parentGID = p.ensureSamplingGID(gid, parentGID)
-		panicEpoch, snapSeq := p.prepareSamplerLineage(true)
+		p.activeSnapSamplers.Add(1)
 		acquiredSnap = true
+		var startExitedSeq, snapSeq uint64
+		startPanicEpoch, startExitedSeq, snapSeq = p.prepareSamplerLineage(true)
+		tagState = p.enterSamplerSlotTag(samplerSlotOverflow)
 		storedGID = gid
+		sampleSeq := p.overflowSampleSeq.Add(1)
+		overflowInHook = new(atomic.Uint64)
 		p.overflowSamplingGIDs.Store(gid, overflowSamplerInfo{
 			parentGID:       parentGID,
-			startPanicEpoch: panicEpoch,
+			startPanicEpoch: startPanicEpoch,
 			startSnapSeq:    snapSeq,
+			startExitedSeq:  startExitedSeq,
+			sampleSeq:       sampleSeq,
+			slotTagAddr:     uintptr(tagState.heldTag),
+			inHookSeq:       overflowInHook,
 		})
 	}
-	return p.invokeAndStorePressure(targetShard, gid, samplerSlotOverflow, false, 0)
+	return p.invokeAndStorePressure(targetShard, gid, samplerSlotOverflow, false, 0, tagState, startPanicEpoch, overflowInHook)
 }
 
 func (p *pressureState) reentrantFallbackPressureSample(targetShard *pressureState) pressureSample {
@@ -3935,21 +6247,40 @@ func (p *pressureState) onEntrySizeUpdated(oldSize, newSize uint64) {
 		if p.zeroSizeCount < p.lastReclaimedZeroCount {
 			p.lastReclaimedZeroCount = p.zeroSizeCount
 		}
+		if p.zeroSizeCount == 0 {
+			p.lastReclaimedLen = 0
+		}
 	} else if oldSize > 0 && newSize == 0 {
 		p.zeroSizeCount++
 		p.lastReclaimedLen = 0
 	}
 }
 
-func (p *pressureState) onEntryDeleted(size uint64) {
-	p.deletedSinceCompact++
-	if size == 0 && p.zeroSizeCount > 0 {
-		p.zeroSizeCount--
-		if p.zeroSizeCount < p.lastReclaimedZeroCount {
-			p.lastReclaimedZeroCount = p.zeroSizeCount
+func (p *pressureState) onEntryDeleted(size uint64, newLen int) {
+	p.deletedSinceCompact = saturatingAddInt(p.deletedSinceCompact, 1)
+	if size == 0 {
+		if p.zeroSizeCount > 0 {
+			p.zeroSizeCount--
+			if p.zeroSizeCount < p.lastReclaimedZeroCount {
+				p.lastReclaimedZeroCount = p.zeroSizeCount
+			}
 		}
-	} else if size > 0 {
+		if p.zeroSizeCount == 0 {
+			p.lastReclaimedLen = 0
+		} else if newLen < p.lastReclaimedLen {
+			p.lastReclaimedLen = newLen
+		}
+	} else {
 		p.lastReclaimedLen = 0
+	}
+}
+
+func (p *pressureState) reconcileZeroPutWatermarksAfterEvict(prevZeroWatermark, prevLenWatermark, newLen int, evictedWeighted bool) {
+	p.lastReclaimedZeroCount = min(prevZeroWatermark, p.zeroSizeCount)
+	if evictedWeighted || p.zeroSizeCount == 0 {
+		p.lastReclaimedLen = 0
+	} else {
+		p.lastReclaimedLen = min(prevLenWatermark, newLen)
 	}
 }
 
@@ -3967,9 +6298,15 @@ func (p *pressureState) onCompacted(newLen int) {
 	if p.zeroSizeCount < p.lastReclaimedZeroCount {
 		p.lastReclaimedZeroCount = p.zeroSizeCount
 	}
-	if newLen < p.lastReclaimedLen {
+	if p.zeroSizeCount == 0 {
+		p.lastReclaimedLen = 0
+	} else if newLen < p.lastReclaimedLen {
 		p.lastReclaimedLen = newLen
 	}
+}
+
+func exceedsQuarterThreshold(count, peak int) bool {
+	return count > math.MaxInt/slackQuarterMultiplier || uint64(count)*slackQuarterMultiplier >= uint64(peak)
 }
 
 func (p *pressureState) shouldAutoCompactEntryCounts(isDirty, isBackground bool, currentLen int) bool {
@@ -3979,7 +6316,7 @@ func (p *pressureState) shouldAutoCompactEntryCounts(isDirty, isBackground bool,
 	if !isDirty {
 		return false
 	}
-	if p.peakEntryLen > minPeakSlackEntries && p.peakEntryLen > currentLen && p.peakEntryLen-currentLen >= 2 && uint64(p.peakEntryLen-currentLen)*slackQuarterMultiplier >= uint64(p.peakEntryLen) {
+	if p.peakEntryLen > minPeakSlackEntries && p.peakEntryLen > currentLen && p.peakEntryLen-currentLen >= 2 && exceedsQuarterThreshold(p.peakEntryLen-currentLen, p.peakEntryLen) {
 		return true
 	}
 	return p.deletedSinceCompact >= minChurnCompactDeletes && p.deletedSinceCompact >= currentLen
@@ -4030,7 +6367,7 @@ func (p *pressureState) shouldReclaimSingleSurvivorOnMutation(currentLen int, is
 }
 
 func (p *pressureState) shouldCompactAfterMutation(reclaimedPre, netByteReduced, isDirty bool, pressure float64) bool {
-	return isDirty && (reclaimedPre || (netByteReduced && pressure >= p.options.CompactionThreshold && uint64(p.deletedSinceCompact)*slackQuarterMultiplier >= uint64(p.peakEntryLen)))
+	return isDirty && (reclaimedPre || (netByteReduced && pressure >= p.options.CompactionThreshold && exceedsQuarterThreshold(p.deletedSinceCompact, p.peakEntryLen)))
 }
 
 func (p *pressureState) shouldMarkReclaimedAfterMutation(reclaimedPre, netByteReduced bool, sampledEpoch uint64, pressure float64) bool {
@@ -4190,7 +6527,7 @@ func (p *pressureState) isEvictCallbackActive() bool {
 	return p.evictCallbackActive.Load()
 }
 
-func (p *pressureState) matchCandidateEvictCallbackGID(allStacks []byte, targetFrame []byte) uint64 {
+func (p *pressureState) matchCandidateEvictCallbackGIDForSeq(allStacks, targetFrame []byte, expectedHoldSeq uint64) uint64 {
 	rem := allStacks
 	for len(rem) > 0 {
 		var blk []byte
@@ -4202,13 +6539,21 @@ func (p *pressureState) matchCandidateEvictCallbackGID(allStacks []byte, targetF
 		if gid == 0 {
 			continue
 		}
-		if p.isEvictCallbackActive() {
+		active := p.isEvictCallbackActive()
+		if expectedHoldSeq != 0 {
+			active = p.evictHoldSeq.Load() == expectedHoldSeq && !p.evictCallbackActive.Load()
+		}
+		if active {
 			p.evictCallbackParentGID.Store(parentGID)
 			p.evictCallbackGID.Store(gid)
 			return gid
 		}
 	}
 	return 0
+}
+
+func (p *pressureState) matchCandidateEvictCallbackGID(allStacks []byte, targetFrame []byte) uint64 {
+	return p.matchCandidateEvictCallbackGIDForSeq(allStacks, targetFrame, 0)
 }
 
 func (p *pressureState) resolveEvictCallbackHolderFromAllStacksLocked() uint64 {
@@ -4224,13 +6569,24 @@ func (p *pressureState) resolveEvictCallbackHolderFromAllStacksLocked() uint64 {
 	if gid := p.evictCallbackGID.Load(); gid != 0 {
 		return gid
 	}
-	tag, ok := p.activeFastEvictTag()
-	if !ok {
+	holdSeq := p.evictHoldSeq.Load()
+	const fastActiveMask = evictHoldActiveBit | evictHoldFastTagBit
+	if (holdSeq&fastActiveMask) != fastActiveMask || p.evictCallbackActive.Load() {
 		return p.evictCallbackGID.Load()
 	}
+	if fastGID := p.evictFastHolderGID.Load(); fastGID != 0 {
+		fastParent := p.evictFastHolderParentGID.Load()
+		if p.evictHoldSeq.Load() == holdSeq && !p.evictCallbackActive.Load() {
+			p.evictCallbackParentGID.Store(fastParent)
+			p.evictCallbackGID.Store(fastGID)
+			return fastGID
+		}
+		return p.evictCallbackGID.Load()
+	}
+	tag := uint32((holdSeq >> evictHoldTagShift) & evictHoldTagMask)
 	allStacks, poolBuf := captureAllGoroutineStacks()
 	defer releaseAllGoroutineStacks(poolBuf)
-	if gid := p.matchCandidateEvictCallbackGID(allStacks, fastEvictCallbackMarkers[tag]); gid != 0 {
+	if gid := p.matchCandidateEvictCallbackGIDForSeq(allStacks, fastEvictCallbackMarkers[tag], holdSeq); gid != 0 {
 		return gid
 	}
 	return p.evictCallbackGID.Load()
@@ -4306,20 +6662,21 @@ func (p *pressureState) isSameActiveEvictHold(holder, holdSeq uint64) bool {
 }
 
 func (p *pressureState) hasGoroutinesCreatedSinceEvictSnap() bool {
-	return readGoroutinesCreatedInto(&p.evictGCreatedSample) != p.evictSnapGCreated
+	return p.evictSnapGCreated == 0 || readGoroutinesCreatedInto(&p.evictGCreatedSample) != p.evictSnapGCreated
 }
 
 func (p *pressureState) refreshEvictSnapLocked() {
 	if p.evictFastMode.Load() {
 		p.evictFastMode.Store(false)
 	}
-	snap := p.observePreHookLiveGIDsWithSample(true, true, false, &p.evictGCreatedSample)
+	fastSnap, fastOK := captureQuiescentGoidFastSnap(&p.evictGoidSnap)
+	snap, snapG := p.observePreHookLiveGIDsWithSample(true, true, false, &p.evictGCreatedSample)
 	p.evictStartSnapSeq.Store(snap)
-	p.evictSnapGCreated = p.lastObservedGCreated.Load()
-	if fastSnap, ok := captureGoidFastSnap(); ok {
+	p.evictSnapGCreated = snapG
+	if fastOK {
 		p.evictGoidSnap = fastSnap
 	} else {
-		p.evictGoidSnap = goidFastSnap{goidSum: math.MaxUint64}
+		p.evictGoidSnap.clear()
 	}
 	p.evictSnapStale = false
 	if !p.evictExactSnap.Load() {
@@ -4328,13 +6685,14 @@ func (p *pressureState) refreshEvictSnapLocked() {
 }
 
 func (p *pressureState) refreshFastEvictSnapLocked() {
-	snap := p.observePreHookLiveGIDsWithSample(true, true, false, &p.evictGCreatedSample)
+	fastSnap, fastOK := captureQuiescentGoidFastSnap(&p.evictGoidSnap)
+	snap, snapG := p.observePreHookLiveGIDsWithSample(true, true, false, &p.evictGCreatedSample)
 	p.evictStartSnapSeq.Store(snap)
-	p.evictSnapGCreated = p.lastObservedGCreated.Load()
-	if fastSnap, ok := captureGoidFastSnap(); ok {
+	p.evictSnapGCreated = snapG
+	if fastOK {
 		p.evictGoidSnap = fastSnap
 	} else {
-		p.evictGoidSnap = goidFastSnap{goidSum: math.MaxUint64}
+		p.evictGoidSnap.clear()
 	}
 	p.evictSnapStale = false
 }
@@ -4343,22 +6701,28 @@ func (p *pressureState) hasEvictSnapGoroutinesCreated() bool {
 	if matchesGoidFastSnap(&p.evictGoidSnap) {
 		return false
 	}
-	if snap, ok := captureGoidFastSnap(); ok && snap.goidSum == p.evictGoidSnap.goidSum {
-		p.evictGoidSnap = snap
+	return p.hasEvictSnapGoroutinesCreatedSlow()
+}
+
+//go:noinline
+func (p *pressureState) hasEvictSnapGoroutinesCreatedSlow() bool {
+	preSnap, preOK := captureQuiescentGoidFastSnap(&p.evictGoidSnap)
+	if preOK && preSnap.matchesQuiescent(&p.evictGoidSnap) {
+		p.evictGoidSnap = preSnap
 		return false
 	}
 	if p.hasGoroutinesCreatedSinceEvictSnap() {
 		p.evictSnapStale = true
 		return true
 	}
-	if snap, ok := captureGoidFastSnap(); ok {
-		p.evictGoidSnap = snap
+	if preOK {
+		p.evictGoidSnap = preSnap
 	}
 	return false
 }
 
 func (p *pressureState) canEnterFastEvictHold(exact bool, holdIdx uint64) bool {
-	if exact || p.evictSnapStale || (holdIdx&evictLabelRingMask) == 0 ||
+	if exact || p.evictSnapStale || p.evictSnapGCreated == 0 || (holdIdx&evictLabelRingMask) == 0 ||
 		!p.evictFastMode.Load() || runtimeGetProfLabel() != nil {
 		return false
 	}
@@ -4369,9 +6733,10 @@ func (p *pressureState) maybeRotateEvictLabelRingLocked(ring *[evictLabelRingSiz
 	if ring == nil {
 		return nil, true
 	}
-	if readGoroutinesCreated() != p.evictRingEpochGCreated {
+	curG := readGoroutinesCreated()
+	if curG == 0 || curG != p.evictRingEpochGCreated {
 		p.prevEvictLabelRing.Store(ring)
-		ring = newEvictLabelRing()
+		ring = newEvictLabelRing(p.coordID())
 		p.evictLabelRing.Store(ring)
 		p.evictRingEpochGCreated = readGoroutinesCreated()
 		return ring, true
@@ -4397,8 +6762,31 @@ func makeIdleEvictHoldSeq(holdIdx uint64) uint64 {
 
 func (p *pressureState) needsExactEvictSnap(exact, ringRotated, hasCallerLabel bool, ring *[evictLabelRingSize]unsafe.Pointer) bool {
 	return exact || ringRotated || p.evictProbedUnlabeledHolds < 4 ||
-		hasCallerLabel || ring == nil ||
+		p.evictSnapGCreated == 0 || hasCallerLabel || ring == nil ||
 		p.evictLabelTampered.Load() || p.evictCallbackEverContended.Load()
+}
+
+func (p *pressureState) prepareEvictSnapForHoldLocked(exactSnap bool) bool {
+	if exactSnap {
+		p.refreshEvictSnapLocked()
+		return true
+	}
+	if p.evictSnapStale || p.hasGoroutinesCreatedSinceEvictSnap() {
+		p.refreshFastEvictSnapLocked()
+	}
+	if p.evictSnapGCreated == 0 {
+		if p.evictFastMode.Load() {
+			p.evictFastMode.Store(false)
+		}
+		if !p.evictExactSnap.Load() {
+			p.evictExactSnap.Store(true)
+		}
+		return true
+	}
+	if p.evictExactSnap.Load() {
+		p.evictExactSnap.Store(false)
+	}
+	return false
 }
 
 func (p *pressureState) resolveSlowHoldSeqLocked(wantFastTag bool, holdIdx uint64) (uint64, bool) {
@@ -4412,9 +6800,36 @@ func (p *pressureState) resolveSlowHoldSeqLocked(wantFastTag bool, holdIdx uint6
 	return makeSlowActiveEvictHoldSeq(holdIdx), false
 }
 
+func (p *pressureState) installEvictTagLocked(ring *[evictLabelRingSize]unsafe.Pointer, holdIdx uint64, callerLabel unsafe.Pointer, exactSnap bool) {
+	if callerLabel == nil && p.evictProbedUnlabeledHolds < 4 {
+		p.evictProbedUnlabeledHolds++
+	}
+	tag := ring[holdIdx&evictLabelRingMask]
+	p.evictHeldTagAddr = uintptr(tag)
+	p.evictRestoreLabel = callerLabel
+	if !p.evictHasActiveRingTag.Load() {
+		p.evictHasActiveRingTag.Store(true)
+	}
+	if callerLabel == nil && !exactSnap && !p.evictFastMode.Load() {
+		p.evictFastMode.Store(true)
+	}
+	runtimeSetProfLabel(tag)
+}
+
+func (p *pressureState) clearActiveEvictTagLocked() {
+	p.evictHeldTagAddr = 0
+	p.evictRestoreLabel = nil
+	if p.evictFastMode.Load() {
+		p.evictFastMode.Store(false)
+	}
+	if p.evictHasActiveRingTag.Load() {
+		p.evictHasActiveRingTag.Store(false)
+	}
+}
+
 //go:noinline
-func (p *pressureState) beginEvictCallbackHoldSlow(exact, wantFastTag bool, holdIdx uint64, hasCallerLabel bool) bool {
-	seq, useFastTag := p.resolveSlowHoldSeqLocked(wantFastTag, holdIdx)
+func (p *pressureState) beginEvictCallbackHoldSlow(exact, wantFastTag bool, holdIdx uint64, callerLabel unsafe.Pointer) (uint64, bool) {
+	hasCallerLabel := callerLabel != nil
 	ring := p.evictLabelRing.Load()
 	ringRotated := false
 	if holdIdx == 0 {
@@ -4422,42 +6837,18 @@ func (p *pressureState) beginEvictCallbackHoldSlow(exact, wantFastTag bool, hold
 	} else if (holdIdx & evictLabelRingMask) == 0 {
 		ring, ringRotated = p.maybeRotateEvictLabelRingLocked(ring)
 	}
-	exactSnap := p.needsExactEvictSnap(exact, ringRotated, hasCallerLabel, ring)
-	if exactSnap {
-		p.refreshEvictSnapLocked()
+	canInstallRingTag := ring != nil && (!hasCallerLabel || p.isEvictRingTag(callerLabel))
+	seq, useFastTag := p.resolveSlowHoldSeqLocked(wantFastTag && canInstallRingTag, holdIdx)
+	exactSnap := p.prepareEvictSnapForHoldLocked(p.needsExactEvictSnap(exact, ringRotated, hasCallerLabel, ring))
+	if canInstallRingTag {
+		p.installEvictTagLocked(ring, holdIdx, callerLabel, exactSnap)
 	} else {
-		if p.evictSnapStale || p.hasGoroutinesCreatedSinceEvictSnap() {
-			p.refreshFastEvictSnapLocked()
-		}
-		if p.evictExactSnap.Load() {
-			p.evictExactSnap.Store(false)
-		}
+		p.clearActiveEvictTagLocked()
 	}
-	if !hasCallerLabel && ring != nil {
-		if p.evictProbedUnlabeledHolds < 4 {
-			p.evictProbedUnlabeledHolds++
-		}
-		tag := ring[holdIdx&evictLabelRingMask]
-		p.evictHeldTagAddr = uintptr(tag)
-		if !p.evictHasActiveRingTag.Load() {
-			p.evictHasActiveRingTag.Store(true)
-		}
-		if !exactSnap && !p.evictFastMode.Load() {
-			p.evictFastMode.Store(true)
-		}
-		runtimeSetProfLabel(tag)
+	if !useFastTag {
 		p.evictHoldSeq.Store(seq)
-		return useFastTag
 	}
-	p.evictHeldTagAddr = 0
-	if p.evictFastMode.Load() {
-		p.evictFastMode.Store(false)
-	}
-	if p.evictHasActiveRingTag.Load() {
-		p.evictHasActiveRingTag.Store(false)
-	}
-	p.evictHoldSeq.Store(seq)
-	return useFastTag
+	return seq, useFastTag
 }
 
 func (p *pressureState) beginEvictCallbackHold(exact bool) {
@@ -4466,11 +6857,12 @@ func (p *pressureState) beginEvictCallbackHold(exact bool) {
 	if p.canEnterFastEvictHold(exact, holdIdx) {
 		tag := p.evictLabelRing.Load()[holdIdx&evictLabelRingMask]
 		p.evictHeldTagAddr = uintptr(tag)
+		p.evictRestoreLabel = nil
 		runtimeSetProfLabel(tag)
 		p.evictHoldSeq.Store(makeSlowActiveEvictHoldSeq(holdIdx))
 		return
 	}
-	p.beginEvictCallbackHoldSlow(exact, false, holdIdx, runtimeGetProfLabel() != nil)
+	_, _ = p.beginEvictCallbackHoldSlow(exact, false, holdIdx, runtimeGetProfLabel())
 }
 
 func (p *pressureState) latchEvictLabelTampered() {
@@ -4489,8 +6881,10 @@ func (p *pressureState) isEvictRingTag(label unsafe.Pointer) bool {
 	if ring := p.evictLabelRing.Load(); ring != nil && slices.Contains(ring[:], label) {
 		return true
 	}
-	prev := p.prevEvictLabelRing.Load()
-	return prev != nil && slices.Contains(prev[:], label)
+	if prev := p.prevEvictLabelRing.Load(); prev != nil && slices.Contains(prev[:], label) {
+		return true
+	}
+	return isCoordEvictRingTag(label, p.coordIDVal.Load())
 }
 
 func (p *pressureState) clearHeldEvictLabelLocked() {
@@ -4498,12 +6892,14 @@ func (p *pressureState) clearHeldEvictLabelLocked() {
 		_ = p.hasEvictSnapGoroutinesCreated()
 	}
 	tagAddr := p.evictHeldTagAddr
+	restoreLabel := p.evictRestoreLabel
+	p.evictRestoreLabel = nil
 	if tagAddr == 0 {
 		return
 	}
 	p.evictHeldTagAddr = 0
 	if uintptr(runtimeGetProfLabel()) == tagAddr {
-		runtimeSetProfLabel(nil)
+		runtimeSetProfLabel(restoreLabel)
 		return
 	}
 	p.latchEvictLabelTampered()
@@ -4529,13 +6925,64 @@ func (p *pressureState) cacheNonDescendantEvictParent(parentGID, holder, holdSeq
 	}
 }
 
-func (p *pressureState) findExactEvictHolder(allStacks, stack []byte, parentGID uint64, creatorFunc []byte, holder, holdSeq, startSnap uint64) bool {
+func (p *pressureState) beginEvictCallbackPhase() {
+	beginSampleSeq(&p.evictCallbackPhaseSeq)
+}
+
+func (p *pressureState) endEvictCallbackPhase() {
+	endSampleSeq(&p.evictCallbackPhaseSeq)
+}
+
+func (p *pressureState) currentEvictHookPhase() (phase uint64, isFast, inHook bool) {
+	seq := p.evictHoldSeq.Load()
+	if (seq & evictHoldActiveBit) == 0 {
+		return 0, false, false
+	}
+	if (seq&evictHoldFastTagBit) != 0 && !p.evictFastOutsideHook.Load() {
+		if p.evictHoldSeq.Load() == seq {
+			return seq, true, true
+		}
+		return 0, false, false
+	}
+	ps := p.evictCallbackPhaseSeq.Load()
+	return ps, false, (ps & 1) != 0
+}
+
+func (p *pressureState) captureAllStacksWithEvictInHook() (allStacks []byte, bufPtr *[16384]byte, inHook bool) {
+	for attempt := range 2 {
+		phaseBefore, fastBefore, inBefore := p.currentEvictHookPhase()
+		allStacks, bufPtr = captureAllGoroutineStacks()
+		phaseAfter, fastAfter, inAfter := p.currentEvictHookPhase()
+		inHook = inBefore && inAfter && fastBefore == fastAfter && phaseBefore == phaseAfter
+		if inHook || attempt == 1 || !inAfter {
+			return allStacks, bufPtr, inHook
+		}
+		releaseAllGoroutineStacks(bufPtr)
+	}
+	return nil, nil, false
+}
+
+func (p *pressureState) evictAncestorElidedOpts(allowElidedHook bool) ancestorElidedOpts {
+	opts := ancestorElidedOpts{
+		allowElidedHook: allowElidedHook,
+	}
+	if p.options.OnEvictValue != nil || p.options.OnEvictEntry != nil {
+		opts.matchCallbackSym = p.matchesRegisteredEvictCallbackSym
+	}
+	if fastTag, ok := p.activeFastEvictTag(); ok {
+		opts.fastHookMarker = fastEvictCallbackMarkers[fastTag]
+	}
+	return opts
+}
+
+func (p *pressureState) findExactEvictHolder(allStacks, stack []byte, parentGID uint64, creatorFunc []byte, holder, holdSeq, startSnap uint64, allowElidedHook bool) bool {
 	rejectFn := func(ancGID uint64) bool {
 		return ancGID != holder && p.wasLiveAtOrBeforeSnap(ancGID, startSnap)
 	}
-	_, ok := findAncestorCreatorAboveHookOpts(allStacks, stack, parentGID, creatorFunc, []byte("deliverCallbacks"), func(ancGID uint64) bool {
+	elidedOpts := p.evictAncestorElidedOpts(allowElidedHook)
+	_, ok, _ := findAncestorCreatorAboveHookOpts(allStacks, stack, parentGID, creatorFunc, []byte("deliverCallbacks"), func(ancGID uint64) bool {
 		return ancGID == holder
-	}, rejectFn)
+	}, rejectFn, elidedOpts)
 	if ok {
 		return true
 	}
@@ -4543,244 +6990,38 @@ func (p *pressureState) findExactEvictHolder(allStacks, stack []byte, parentGID 
 	return false
 }
 
-func (p *pressureState) resolveHolderEvictHookIdx(holderBlk []byte) int {
-	if fastTag, ok := p.activeFastEvictTag(); ok {
-		if mIdx := bytes.Index(holderBlk, fastEvictCallbackMarkers[fastTag]); mIdx > 0 {
-			return bytes.LastIndex(holderBlk[:mIdx], []byte("deliverCallbacks"))
-		}
-	}
-	if pIdx := bytes.LastIndex(holderBlk, []byte("deliverCallbacksPendingBatch")); pIdx > 0 {
-		return pIdx
-	}
-	return bytes.LastIndex(holderBlk, []byte("deliverCallbacks"))
+func (p *pressureState) resolveHolderEvictHookIdx(holderBlk []byte, allowElidedHook bool) int {
+	holderBlk = trimGoroutineAncestors(holderBlk)
+	return resolveHookSplitIdx(holderBlk, []byte("deliverCallbacks"), p.evictAncestorElidedOpts(allowElidedHook))
 }
 
-func extractHolderTopFileLine(holderBlk []byte) (string, int) {
-	_, after, ok := bytes.Cut(holderBlk, []byte("\n\t"))
-	if !ok {
-		return "", 0
-	}
-	lineBytes, _, _ := bytes.Cut(after, []byte{'\n'})
-	if sp := bytes.LastIndexByte(lineBytes, ' '); sp > 0 {
-		lineBytes = lineBytes[:sp]
-	}
-	colon := bytes.LastIndexByte(lineBytes, ':')
-	if colon <= 0 {
-		return "", 0
-	}
-	lineNum, consumed := parseDecimalUint64(lineBytes[colon+1:])
-	if consumed == 0 {
-		return "", 0
-	}
-	return string(lineBytes[:colon]), int(lineNum)
-}
-
-func fetchPprofGoroutineProfile() ([]pprofStackRecord, []unsafe.Pointer) {
-	n, _ := pprofGoroutineProfileWithLabels(nil, nil)
-	for {
-		size := n + 16
-		recs := make([]pprofStackRecord, size)
-		labels := make([]unsafe.Pointer, size)
-		got, ok := pprofGoroutineProfileWithLabels(recs, labels)
-		if ok {
-			return recs[:got], labels[:got]
-		}
-		n = got
-	}
-}
-
-func matchPprofRecordFrame(fr runtime.Frame, fastFuncSuffix, topFile string, topLine int) (bool, bool, bool) {
-	hasFast := fastFuncSuffix != "" && strings.HasSuffix(fr.Function, fastFuncSuffix)
-	hasDeliver := strings.Contains(fr.Function, "deliverCallbacks")
-	hasTop := topLine > 0 && fr.Line == topLine && fr.File == topFile
-	return hasFast, hasDeliver, hasTop
-}
-
-func scanPprofRecordFlags(pcs []uintptr, fastFuncSuffix, topFile string, topLine int) (bool, bool, bool) {
-	if len(pcs) == 0 {
-		return false, false, false
-	}
-	var hasFast, hasDeliver, hasTopLoc bool
-	frames := runtime.CallersFrames(pcs)
-	for {
-		fr, more := frames.Next()
-		f, d, t := matchPprofRecordFrame(fr, fastFuncSuffix, topFile, topLine)
-		if f {
-			hasFast = true
-		}
-		if d {
-			hasDeliver = true
-		}
-		if t {
-			hasTopLoc = true
-		}
-		if !more {
-			return hasFast, hasDeliver, hasTopLoc
-		}
-	}
-}
-
-func isActiveTagHolderRecord(recLabel, activeTag unsafe.Pointer, topLine int, hasTop bool) bool {
-	return activeTag != nil && recLabel == activeTag && (topLine == 0 || hasTop)
-}
-
-func lookupHolderPprofLabel(holderBlk []byte, activeTag unsafe.Pointer, fastTag uint32, hasFastTag bool) (unsafe.Pointer, bool) {
-	topFile, topLine := extractHolderTopFileLine(holderBlk)
-	var fastSuffix string
-	if hasFastTag && fastTag < numPressureHookTags {
-		fastSuffix = fastEvictFuncSuffixes[fastTag]
-	}
-	recs, labels := fetchPprofGoroutineProfile()
-	var fbLabel unsafe.Pointer
-	var fbMatches int
-	for i := range recs {
-		hasFast, hasDeliver, hasTop := scanPprofRecordFlags(recs[i].Stack, fastSuffix, topFile, topLine)
-		if hasFast {
-			return labels[i], true
-		}
-		if !hasDeliver {
-			continue
-		}
-		if isActiveTagHolderRecord(labels[i], activeTag, topLine, hasTop) {
-			return labels[i], true
-		}
-		if hasTop {
-			fbLabel = labels[i]
-			fbMatches++
-		}
-	}
-	if fbMatches == 1 {
-		return fbLabel, true
-	}
-	return nil, false
-}
-
-func findDirectHopForHolder(allStacks, callerStack []byte, parentGID uint64, creatorFunc []byte, holder uint64) ([]byte, []byte, bool) {
-	if parentGID == holder {
-		return creatorFunc, callerStack, true
-	}
-	currGID, lastCreator, lastStack := parentGID, creatorFunc, callerStack
-	const maxHops = 64
-	for range maxHops {
-		if currGID == 0 {
-			return lastCreator, lastStack, false
-		}
-		blk, nextParent, nextCreator, found := findGoroutineBlockByID(allStacks, currGID)
-		if !found {
-			return lastCreator, lastStack, false
-		}
-		if nextParent == holder {
-			return nextCreator, blk, true
-		}
-		currGID, lastCreator, lastStack = nextParent, nextCreator, blk
-	}
-	return lastCreator, lastStack, false
-}
-
-func isCreatorStrictlyBelowHook(holderBlk, aboveHook, belowHook, rootCreator []byte) bool {
-	if len(rootCreator) == 0 || isStdlibWaitGroupGoCreator(rootCreator) || isInternalLRUMethodFrame(rootCreator) {
-		return false
-	}
-	return sectionOwnsSymbol(belowHook, rootCreator) &&
-		!aboveHookOwnsSymbol(holderBlk, aboveHook, rootCreator)
-}
-
-func classifyChildFrameOwnership(holderBlk, aboveHook, belowHook, fn []byte) (matchedAbove, isBelowOwner bool) {
-	if aboveHookOwnsSymbol(holderBlk, aboveHook, fn) {
-		return true, false
-	}
-	if sectionOwnsSymbol(belowHook, fn) {
-		return false, true
-	}
-	owner := findClosureOwnerInStack(holderBlk, fn)
-	if len(owner) > 0 && containsCreatorCallFrame(belowHook, owner) {
-		return false, true
-	}
-	return false, false
-}
-
-func matchChildStackFramesAboveHook(holderBlk, aboveHook, belowHook, childStack []byte) (matchedAbove, sawBelowOwner bool) {
-	end := bytes.LastIndex(childStack, []byte("\ncreated by "))
-	if end <= 0 {
-		return false, false
-	}
-	rest := childStack[:end]
-	const maxBottomFrames = 8
-	for range maxBottomFrames {
-		var fn []byte
-		fn, rest = popBottomCallFrame(rest)
-		if len(fn) == 0 || isInternalLRUMethodFrame(fn) {
-			return false, sawBelowOwner
-		}
-		if bytes.Equal(fn, []byte("sync.(*WaitGroup).Go.func1")) {
-			continue
-		}
-		above, below := classifyChildFrameOwnership(holderBlk, aboveHook, belowHook, fn)
-		if above {
-			return true, false
-		}
-		if below {
-			sawBelowOwner = true
-		}
-	}
-	return false, sawBelowOwner
-}
-
-func (p *pressureState) matchesHolderPprofLabel(holderBlk []byte, activeTag, callerLabel unsafe.Pointer) bool {
-	if callerLabel == nil || isAnyEvictRingTag(callerLabel) {
-		return false
-	}
-	fastTag, hasFastTag := p.activeFastEvictTag()
-	holderLabel, found := lookupHolderPprofLabel(holderBlk, activeTag, fastTag, hasFastTag)
-	return found && holderLabel == callerLabel
-}
-
-func (p *pressureState) verifyLiveHopFromHolderAboveHook(holderBlk, aboveHook, belowHook, hopCreator, hopChildStack []byte, activeTag, callerLabel unsafe.Pointer) bool {
-	if isCreatorStrictlyBelowHook(holderBlk, aboveHook, belowHook, hopCreator) {
-		return false
-	}
-	matchedAbove, sawBelowOwner := matchChildStackFramesAboveHook(holderBlk, aboveHook, belowHook, hopChildStack)
-	if matchedAbove || p.matchesHolderPprofLabel(holderBlk, activeTag, callerLabel) {
-		return true
-	}
-	return !sawBelowOwner
-}
-
-func (p *pressureState) verifyFastMismatchLayer1(allStacks, stack []byte, parentGID uint64, creatorFunc []byte, holder, startSnap uint64, activeTag, callerLabel unsafe.Pointer) bool {
+func (p *pressureState) verifyFastMismatchLayer1(allStacks, stack []byte, parentGID uint64, creatorFunc []byte, holder, startSnap uint64, allowElidedHook bool) bool {
 	rejectFn := func(ancGID uint64) bool {
 		return ancGID != holder && p.wasLiveAtOrBeforeSnap(ancGID, startSnap)
 	}
-	if _, matched := findAncestorCreatorAboveHookOpts(allStacks, stack, parentGID, creatorFunc, []byte("deliverCallbacks"), func(ancGID uint64) bool {
+	elidedOpts := p.evictAncestorElidedOpts(allowElidedHook)
+	if _, matched, _ := findAncestorCreatorAboveHookOpts(allStacks, stack, parentGID, creatorFunc, []byte("deliverCallbacks"), func(ancGID uint64) bool {
 		return ancGID == holder
-	}, rejectFn); !matched {
+	}, rejectFn, elidedOpts); !matched {
 		return false
 	}
 	holderBlk, _, _, found := findGoroutineBlockByID(allStacks, holder)
 	if !found {
 		return false
 	}
-	hookIdx := p.resolveHolderEvictHookIdx(holderBlk)
-	if hookIdx <= 0 || !hasCallFrameAboveHook(holderBlk[:hookIdx]) {
-		return false
+	if hookIdx := p.resolveHolderEvictHookIdx(holderBlk, allowElidedHook); hookIdx > 0 {
+		return hasCallFrameAboveHook(holderBlk[:hookIdx])
 	}
-	aboveHook, belowHook := holderBlk[:hookIdx], holderBlk[hookIdx:]
-	if isAnyEvictRingTag(callerLabel) && !bytes.Contains(aboveHook, []byte("deliverCallbacks")) {
-		return false
-	}
-	hopCreator, hopChildStack, foundHop := findDirectHopForHolder(allStacks, stack, parentGID, creatorFunc, holder)
-	if !foundHop {
-		return true
-	}
-	return p.verifyLiveHopFromHolderAboveHook(holderBlk, aboveHook, belowHook, hopCreator, hopChildStack, activeTag, callerLabel)
+	return allowElidedHook && bytes.Contains(trimGoroutineAncestors(holderBlk), framesElidedMarker)
 }
 
 //go:noinline
-func (p *pressureState) resolveFastModeEvictMismatch(stack []byte, gid, parentGID uint64, creatorFunc []byte, holder, holdSeq, startSnap uint64, activeTag, callerLabel unsafe.Pointer) bool {
+func (p *pressureState) resolveFastModeEvictMismatch(stack []byte, gid, parentGID uint64, creatorFunc []byte, holder, holdSeq, startSnap uint64, callerLabel unsafe.Pointer) bool {
 	if !isAnyEvictRingTag(callerLabel) {
 		p.latchEvictLabelTampered()
 	}
-	allStacks, bufPtr := captureAllGoroutineStacks()
-	ok := p.verifyFastMismatchLayer1(allStacks, stack, parentGID, creatorFunc, holder, startSnap, activeTag, callerLabel)
+	allStacks, bufPtr, inHook := p.captureAllStacksWithEvictInHook()
+	ok := p.verifyFastMismatchLayer1(allStacks, stack, parentGID, creatorFunc, holder, startSnap, inHook)
 	releaseAllGoroutineStacks(bufPtr)
 	if ok {
 		p.cacheConfirmedEvictChild(gid, holder, holdSeq)
@@ -4798,18 +7039,18 @@ func (p *pressureState) isDescendantOfEvictHolder(stack []byte, gid, parentGID u
 	if p.preRejectEvictDescendant(gid, parentGID, holder, holdSeq, startSnap) {
 		return false
 	}
-	if !exactSnap {
-		if activeTag != nil && callerLabel == activeTag {
-			return true
-		}
-		if callerLabel != nil && p.isEvictRingTag(callerLabel) {
-			p.cacheNonDescendantEvictParent(parentGID, holder, holdSeq)
-			return false
-		}
-		return p.resolveFastModeEvictMismatch(stack, gid, parentGID, creatorFunc, holder, holdSeq, startSnap, activeTag, callerLabel)
+	if activeTag != nil && callerLabel == activeTag {
+		return true
 	}
-	allStacks, bufPtr := captureAllGoroutineStacks()
-	ok := p.findExactEvictHolder(allStacks, stack, parentGID, creatorFunc, holder, holdSeq, startSnap)
+	if callerLabel != nil && callerLabel != activeTag && p.isEvictRingTag(callerLabel) {
+		p.cacheNonDescendantEvictParent(parentGID, holder, holdSeq)
+		return false
+	}
+	if !exactSnap {
+		return p.resolveFastModeEvictMismatch(stack, gid, parentGID, creatorFunc, holder, holdSeq, startSnap, callerLabel)
+	}
+	allStacks, bufPtr, inHook := p.captureAllStacksWithEvictInHook()
+	ok := p.findExactEvictHolder(allStacks, stack, parentGID, creatorFunc, holder, holdSeq, startSnap, inHook)
 	releaseAllGoroutineStacks(bufPtr)
 	return ok
 }
@@ -4825,16 +7066,62 @@ func (p *pressureState) activeEvictRingTagForSeq(holdSeq uint64) unsafe.Pointer 
 	return ring[(holdSeq>>evictHoldIdxShift)&evictLabelRingMask]
 }
 
-func (p *pressureState) isContendedCallerEvictChild(stack []byte, gid, parentGID uint64, creatorFunc []byte, holder uint64) (bool, uint64) {
-	if holder == 0 {
-		return false, 0
+func (p *pressureState) isEvictChildWithUnresolvedHolder(gid, parentGID, holdSeq uint64) bool {
+	if parentGID == 0 {
+		return false
 	}
+	activeTag := p.activeEvictRingTagForSeq(holdSeq)
+	startSnap := p.evictStartSnapSeq.Load()
+	if activeTag == nil || runtimeGetProfLabel() != activeTag {
+		return false
+	}
+	return p.evictHoldSeq.Load() == holdSeq &&
+		!p.wasLiveAtOrBeforeSnap(gid, startSnap) &&
+		p.evictHoldSeq.Load() == holdSeq
+}
+
+func (p *pressureState) activeEvictHookPhaseForHold(holdSeq uint64) (phase uint64, isFast, ok bool) {
+	phase, isFast, inHook := p.currentEvictHookPhase()
+	if !inHook || (isFast && phase != holdSeq) || p.evictHoldSeq.Load() != holdSeq {
+		return 0, false, false
+	}
+	return phase, isFast, true
+}
+
+func (p *pressureState) isSameEvictHookPhase(holdSeq, phase uint64, isFast bool) bool {
+	phaseAfter, isFastAfter, inHookAfter := p.currentEvictHookPhase()
+	return inHookAfter && isFastAfter == isFast && phaseAfter == phase && p.evictHoldSeq.Load() == holdSeq
+}
+
+func (p *pressureState) canEnqueueForMatchedHold(matchedHoldSeq uint64) bool {
+	if matchedHoldSeq == 0 {
+		return true
+	}
+	if (matchedHoldSeq & 1) == 0 {
+		return false
+	}
+	_, _, ok := p.activeEvictHookPhaseForHold(matchedHoldSeq)
+	return ok
+}
+
+func (p *pressureState) isContendedCallerEvictChild(stack []byte, gid, parentGID uint64, creatorFunc []byte, holder uint64) (bool, uint64) {
 	holdSeq := p.evictHoldSeq.Load()
 	if (holdSeq & 1) == 0 {
 		return false, 0
 	}
-	if holder == gid {
+	if holder != 0 && holder == gid {
 		if p.evictHoldSeq.Load() == holdSeq {
+			return true, holdSeq
+		}
+		return false, 0
+	}
+	phase, isFast, ok := p.activeEvictHookPhaseForHold(holdSeq)
+	if !ok {
+		return false, 0
+	}
+	if holder == 0 {
+		if p.isEvictChildWithUnresolvedHolder(gid, parentGID, holdSeq) &&
+			p.isSameEvictHookPhase(holdSeq, phase, isFast) {
 			return true, holdSeq
 		}
 		return false, 0
@@ -4846,7 +7133,7 @@ func (p *pressureState) isContendedCallerEvictChild(stack []byte, gid, parentGID
 		return false, 0
 	}
 	if p.isDescendantOfEvictHolder(stack, gid, parentGID, creatorFunc, holder, holdSeq, startSnap, exactSnap, activeTag, runtimeGetProfLabel()) &&
-		p.evictHoldSeq.Load() == holdSeq {
+		p.isSameEvictHookPhase(holdSeq, phase, isFast) {
 		return true, holdSeq
 	}
 	return false, 0
@@ -4861,7 +7148,7 @@ func (p *pressureState) lockEvictCallbackSlow() (bool, uint64) {
 	stack, bufPtr := captureCurrentGoroutineStack()
 	gid, parentGID, creatorFunc := parseStackGoroutineParentAndCreator(stack)
 	fastTag, hasFastTag := p.activeFastEvictTag()
-	isMyTagFrame := hasFastTag && bytes.Contains(stack, fastEvictCallbackMarkers[fastTag])
+	isMyTagFrame := hasFastTag && currentStackHasFastEvictTag(stack, fastTag)
 
 	holder := p.resolveActiveEvictCallbackHolder(gid, parentGID, isMyTagFrame)
 	isChild, matchedHoldSeq := p.isContendedCallerEvictChild(stack, gid, parentGID, creatorFunc, holder)
@@ -4881,11 +7168,16 @@ func (p *pressureState) lockEvictCallbackSlow() (bool, uint64) {
 
 //go:noinline
 func (p *pressureState) deliverCallbacksPendingBatch(queue []func()) {
-	defer clear(queue)
+	defer func() {
+		p.endEvictCallbackPhase()
+		clear(queue)
+	}()
+	p.beginEvictCallbackPhase()
 	for i, fn := range queue {
 		queue[i] = nil
 		fn()
 	}
+	p.endEvictCallbackPhase()
 }
 
 func (p *pressureState) drainPendingEvictCallbacks() {
@@ -4910,27 +7202,63 @@ func (p *pressureState) assignFastEvictTagLocked(id uint64, base, tag uint32) {
 	p.evictFastOwned = true
 }
 
-func (p *pressureState) tryAcquireFastEvictLeaseLocked() bool {
-	if p.evictFastOwned {
-		return true
-	}
-	id := p.hookIDVal.Load()
-	if id == 0 {
-		id = p.hookID()
-	}
-	base := p.evictTag(id)
+func (p *pressureState) taintFastEvictTagLocked(tag uint32) {
+	stack, bufPtr := captureCurrentGoroutineStack()
+	gid, _ := parseStackGoroutineAndParentID(stack)
+	releaseCurrentGoroutineStack(bufPtr)
+
 	fastEvictTagLeaseMu.Lock()
-	defer fastEvictTagLeaseMu.Unlock()
+	p.evictFastOwned = false
+	if fastEvictTagOwners[tag].Value() == p {
+		fastEvictTagOwners[tag] = weak.Pointer[pressureState]{}
+	}
+	fastEvictTaintedGIDs[tag] = gid
+	fastEvictTaintedMask |= uint8(1) << tag
+	fastEvictTagLeaseMu.Unlock()
+}
+
+func reclaimTaintedFastEvictTagsLocked() bool {
+	if fastEvictTaintedMask == 0 {
+		return false
+	}
+	allStacks, bufPtr := captureAllGoroutineStacks()
+	reclaimed := false
+	for tag := range uint32(numPressureHookTags) {
+		bit := uint8(1) << tag
+		if (fastEvictTaintedMask & bit) == 0 {
+			continue
+		}
+		if isTaintedTagClearInStacks(allStacks, fastEvictTaintedGIDs[tag], fastEvictCallbackMarkers[tag]) {
+			fastEvictTaintedMask &^= bit
+			fastEvictTaintedGIDs[tag] = 0
+			reclaimed = true
+		}
+	}
+	releaseAllGoroutineStacks(bufPtr)
+	return reclaimed
+}
+
+func (p *pressureState) tryAcquireFreeUntaintedFastEvictTagLocked(id uint64, base uint32) bool {
 	for offset := range uint32(numPressureHookTags) {
 		tag := (base + offset) & (numPressureHookTags - 1)
+		if (fastEvictTaintedMask & (uint8(1) << tag)) != 0 {
+			continue
+		}
 		owner := fastEvictTagOwners[tag].Value()
 		if owner == nil || owner == p {
 			p.assignFastEvictTagLocked(id, base, tag)
 			return true
 		}
 	}
+	return false
+}
+
+func (p *pressureState) tryStealUntaintedFastEvictTagLocked(id uint64, base uint32) bool {
 	for offset := range uint32(numPressureHookTags) {
 		tag := (base + offset) & (numPressureHookTags - 1)
+		if (fastEvictTaintedMask & (uint8(1) << tag)) != 0 {
+			continue
+		}
 		owner := fastEvictTagOwners[tag].Value()
 		if owner == nil {
 			p.assignFastEvictTagLocked(id, base, tag)
@@ -4944,6 +7272,27 @@ func (p *pressureState) tryAcquireFastEvictLeaseLocked() bool {
 		}
 	}
 	return false
+}
+
+func (p *pressureState) tryAcquireFastEvictLeaseLocked() bool {
+	if p.evictFastOwned {
+		return true
+	}
+	id := p.hookIDVal.Load()
+	if id == 0 {
+		id = p.hookID()
+	}
+	base := p.evictTag(id)
+	fastEvictTagLeaseMu.Lock()
+	defer fastEvictTagLeaseMu.Unlock()
+	if p.tryAcquireFreeUntaintedFastEvictTagLocked(id, base) {
+		return true
+	}
+	if fastEvictTaintedMask != 0 && reclaimTaintedFastEvictTagsLocked() &&
+		p.tryAcquireFreeUntaintedFastEvictTagLocked(id, base) {
+		return true
+	}
+	return p.tryStealUntaintedFastEvictTagLocked(id, base)
 }
 
 //go:noinline
@@ -4979,6 +7328,9 @@ func (p *pressureState) resetEvictHolderStateLocked() {
 	p.evictCallbackActive.Store(false)
 	p.evictCallbackGID.Store(0)
 	p.evictCallbackParentGID.Store(0)
+	p.evictFastHolderGIDVal = 0
+	p.evictFastHolderGID.Store(0)
+	p.evictFastOutsideHook.Store(false)
 	p.evictNonDescendantHolder.Store(0)
 	p.evictConfirmedChildHold.Store(0)
 	p.evictCallbackContended.Store(false)
@@ -5074,11 +7426,11 @@ func (q *evictCallbackQueue[V]) takeEvents() []evictEvent[V] {
 
 //go:noinline
 func (q *evictCallbackQueue[V]) tryEnqueuePendingCallback(p *pressureState, matchedHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) bool {
-	if matchedHoldSeq != 0 && ((matchedHoldSeq&1) == 0 || p.evictHoldSeq.Load() != matchedHoldSeq) {
+	if !p.canEnqueueForMatchedHold(matchedHoldSeq) {
 		return false
 	}
 	p.evictCallbackResolveMu.Lock()
-	if matchedHoldSeq != 0 && ((matchedHoldSeq&1) == 0 || p.evictHoldSeq.Load() != matchedHoldSeq) {
+	if !p.canEnqueueForMatchedHold(matchedHoldSeq) {
 		p.evictCallbackResolveMu.Unlock()
 		return false
 	}
@@ -5165,11 +7517,12 @@ func (p *pressureState) tryFastUnlockEvictSlot() (uncontended, fastReady bool) {
 	if p.evictCallbackContended.Load() || p.evictPendingEnqueues.Load() != 0 {
 		return false, false
 	}
-	return true, p.evictHeldTagAddr != 0 && p.evictFastMode.Load()
+	return true, p.evictHeldTagAddr != 0 && p.evictRestoreLabel == nil && p.evictFastMode.Load()
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) deliverCallbacks(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
+func (q *evictCallbackQueue[V]) deliverCallbacks(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (uncontended, fastReady bool) {
+	p.evictHoldSeq.Store(fastHoldSeq)
 	if q.n == 1 {
 		ev := q.buf[0]
 		q.buf[0] = evictEvent[V]{}
@@ -5180,61 +7533,69 @@ func (q *evictCallbackQueue[V]) deliverCallbacks(onVal func(V, EvictionReason), 
 		if onEntry != nil {
 			onEntry(ev.key, ev.value, ev.reason)
 		}
-		return
+	} else {
+		q.deliverMultiCallbacks(onVal, onEntry)
 	}
-	q.deliverMultiCallbacks(onVal, onEntry)
+	uncontended, fastReady = p.tryFastUnlockEvictSlot()
+	if !uncontended {
+		p.evictFastOutsideHook.Store(true)
+	}
+	return uncontended, fastReady
 }
 
 //go:noinline
 func (q *evictCallbackQueue[V]) deliverCallbacksSlow(p *pressureState, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
 	panicked := true
 	defer func() {
+		p.endEvictCallbackPhase()
 		if panicked {
 			p.unlockEvictCallbackSlow(false)
 		}
 	}()
+	p.beginEvictCallbackPhase()
 	q.deliverMultiCallbacks(onVal, onEntry)
+	p.endEvictCallbackPhase()
 	panicked = false
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks0(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks0(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks1(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks1(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks2(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks2(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks3(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks3(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks4(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks4(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks5(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks5(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks6(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks6(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
-func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks7(onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
-	q.deliverCallbacks(onVal, onEntry)
+func (q *evictCallbackQueue[V]) invokeFastEvictCallbacks7(p *pressureState, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) (bool, bool) {
+	return q.deliverCallbacks(p, fastHoldSeq, onVal, onEntry)
 }
 
 //go:noinline
@@ -5249,33 +7610,40 @@ func (p *pressureState) finishNonFastEvictDelivery(uncontended bool) {
 	}
 }
 
-func (q *evictCallbackQueue[V]) dispatchFastCallbacks(p *pressureState, tag uint32, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
+//go:noinline
+func (p *pressureState) unlockPanickedFastEvictCallback() {
+	p.evictFastOutsideHook.Store(true)
+	p.taintFastEvictTagLocked(p.evictFastTag)
+	p.unlockEvictCallbackSlow(false)
+}
+
+func (q *evictCallbackQueue[V]) dispatchFastCallbacks(p *pressureState, tag uint32, fastHoldSeq uint64, onVal func(V, EvictionReason), onEntry func(string, V, EvictionReason)) {
 	panicked := true
 	defer func() {
 		if panicked {
-			p.unlockEvictCallbackSlow(false)
+			p.unlockPanickedFastEvictCallback()
 		}
 	}()
+	var uncontended, fastReady bool
 	switch tag {
 	case 0:
-		q.invokeFastEvictCallbacks0(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks0(p, fastHoldSeq, onVal, onEntry)
 	case 1:
-		q.invokeFastEvictCallbacks1(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks1(p, fastHoldSeq, onVal, onEntry)
 	case 2:
-		q.invokeFastEvictCallbacks2(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks2(p, fastHoldSeq, onVal, onEntry)
 	case 3:
-		q.invokeFastEvictCallbacks3(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks3(p, fastHoldSeq, onVal, onEntry)
 	case 4:
-		q.invokeFastEvictCallbacks4(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks4(p, fastHoldSeq, onVal, onEntry)
 	case 5:
-		q.invokeFastEvictCallbacks5(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks5(p, fastHoldSeq, onVal, onEntry)
 	case 6:
-		q.invokeFastEvictCallbacks6(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks6(p, fastHoldSeq, onVal, onEntry)
 	default:
-		q.invokeFastEvictCallbacks7(onVal, onEntry)
+		uncontended, fastReady = q.invokeFastEvictCallbacks7(p, fastHoldSeq, onVal, onEntry)
 	}
 	panicked = false
-	uncontended, fastReady := p.tryFastUnlockEvictSlot()
 	if fastReady && uintptr(runtimeGetProfLabel()) == p.evictHeldTagAddr {
 		p.evictHeldTagAddr = 0
 		runtimeSetProfLabel(nil)
@@ -5286,6 +7654,22 @@ func (q *evictCallbackQueue[V]) dispatchFastCallbacks(p *pressureState, tag uint
 		return
 	}
 	p.finishNonFastEvictDelivery(uncontended)
+}
+
+func (p *pressureState) prepareFastEvictHolderGID() bool {
+	if fastGID, fastParent, ok := currentGoidAndParentFast(); ok {
+		if fastGID != p.evictFastHolderGIDVal {
+			p.evictFastHolderParentGID.Store(fastParent)
+			p.evictFastHolderGID.Store(fastGID)
+			p.evictFastHolderGIDVal = fastGID
+		}
+		return true
+	}
+	if p.evictFastHolderGIDVal != 0 {
+		p.evictFastHolderGID.Store(0)
+		p.evictFastHolderGIDVal = 0
+	}
+	return !hasDeepLogicalOuterStack()
 }
 
 //go:noinline
@@ -5322,16 +7706,17 @@ func (q *evictCallbackQueue[V]) invokeNonEmpty(p *pressureState, onVal func(V, E
 	if (onVal != nil || onEntry != nil) && p.evictCallbackMu.TryLock() {
 		holdIdx := nextEvictHoldIdx(p.evictHoldSeq.Load())
 		p.evictCurHoldIdx = holdIdx
-		if p.evictFastOwned && p.canEnterFastEvictHold(q.exactSnap, holdIdx) {
+		allowFastTag := p.prepareFastEvictHolderGID()
+		if allowFastTag && p.evictFastOwned && p.canEnterFastEvictHold(q.exactSnap, holdIdx) {
 			tag := p.evictLabelRing.Load()[holdIdx&evictLabelRingMask]
 			p.evictHeldTagAddr = uintptr(tag)
 			runtimeSetProfLabel(tag)
-			p.evictHoldSeq.Store(makeFastActiveEvictHoldSeq(holdIdx, p.evictFastTag))
-			q.dispatchFastCallbacks(p, p.evictFastTag, onVal, onEntry)
+			fastHoldSeq := makeFastActiveEvictHoldSeq(holdIdx, p.evictFastTag)
+			q.dispatchFastCallbacks(p, p.evictFastTag, fastHoldSeq, onVal, onEntry)
 			return
 		}
-		if p.beginEvictCallbackHoldSlow(q.exactSnap, true, holdIdx, runtimeGetProfLabel() != nil) {
-			q.dispatchFastCallbacks(p, p.evictFastTag, onVal, onEntry)
+		if fastHoldSeq, useFastTag := p.beginEvictCallbackHoldSlow(q.exactSnap, allowFastTag, holdIdx, runtimeGetProfLabel()); useFastTag {
+			q.dispatchFastCallbacks(p, p.evictFastTag, fastHoldSeq, onVal, onEntry)
 			return
 		}
 		q.invokeLockedNoFastTagSlow(p, onVal, onEntry)
@@ -5397,16 +7782,16 @@ func (p *pressureState) recordEviction(reason EvictionReason, weight uint64) {
 	switch reason {
 	case EvictionReasonCapacity:
 		p.evictionsCapacity++
-		p.evictedWeightCapacity += weight
+		p.evictedWeightCapacity = saturatingAddUint64(p.evictedWeightCapacity, weight)
 	case EvictionReasonPressure:
 		p.evictionsPressure++
-		p.evictedWeightPressure += weight
+		p.evictedWeightPressure = saturatingAddUint64(p.evictedWeightPressure, weight)
 	case EvictionReasonDeleted:
 		p.evictionsDeleted++
-		p.evictedWeightDeleted += weight
+		p.evictedWeightDeleted = saturatingAddUint64(p.evictedWeightDeleted, weight)
 	case EvictionReasonReplaced:
 		p.evictionsReplaced++
-		p.evictedWeightReplaced += weight
+		p.evictedWeightReplaced = saturatingAddUint64(p.evictedWeightReplaced, weight)
 	}
 }
 
@@ -5466,6 +7851,12 @@ func (p *pressureState) snapshotBaseStats(backend Backend, currentSize, maxSize 
 func (p *pressureState) checkWatermarkInvariants(currentLen int) {
 	if p.zeroSizeCount < 0 || p.zeroSizeCount > currentLen {
 		panic(fmt.Sprintf("lru invariant violation: invalid zeroSizeCount %d for len %d", p.zeroSizeCount, currentLen))
+	}
+	if p.lastReclaimedLen < 0 || p.lastReclaimedLen > currentLen {
+		panic(fmt.Sprintf("lru invariant violation: invalid lastReclaimedLen %d for len %d", p.lastReclaimedLen, currentLen))
+	}
+	if p.zeroSizeCount == 0 && p.lastReclaimedLen != 0 {
+		panic(fmt.Sprintf("lru invariant violation: non-zero lastReclaimedLen %d with zeroSizeCount == 0", p.lastReclaimedLen))
 	}
 	if p.deletedSinceCompact < 0 {
 		panic(fmt.Sprintf("lru invariant violation: negative deletedSinceCompact %d", p.deletedSinceCompact))

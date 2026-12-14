@@ -80,7 +80,7 @@ func DefaultComparisonConfig() ComparisonConfig {
 	}
 }
 
-// Validate checks that all configured thresholds and noise floors are non-negative numbers.
+// Validate checks that all configured thresholds, noise floors, and target rules are valid.
 func (c ComparisonConfig) Validate() error {
 	fields := []struct {
 		name string
@@ -98,6 +98,11 @@ func (c ComparisonConfig) Validate() error {
 	for _, f := range fields {
 		if math.IsNaN(f.val) || math.IsInf(f.val, 0) || f.val < 0 {
 			return fmt.Errorf("invalid %s value %v: must be finite and >= 0", f.name, f.val)
+		}
+	}
+	if len(c.TargetRules) > 0 {
+		if _, err := validateTargetRules(c.TargetRules); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -336,7 +341,11 @@ func evaluateHigherIsBetterDelta(d MetricDelta, baseVal, candVal, minDelta, thre
 	// DirectionHigherIsBetter (e.g., reclaimed-B/op): a decrease is a regression.
 	adverseLoss := baseVal - candVal
 	if baseVal <= 0 {
-		d.RelChange = 0
+		if baseVal == 0 && candVal > 0 {
+			d.RelChange = math.Inf(1)
+		} else {
+			d.RelChange = 0
+		}
 		d.Regressed = false
 		return d
 	}
