@@ -604,9 +604,27 @@ func (o *zeroAllocObserver) ObserveFloat64(_ metric.Float64Observable, _ float64
 	o.float64Calls++
 }
 
+type namedInt64Counter struct {
+	noop.Int64ObservableCounter
+	name string
+}
+
+type namedInt64Gauge struct {
+	noop.Int64ObservableGauge
+	name string
+}
+
 type callbackCapturingMeter struct {
 	noop.Meter
 	cb metric.Callback
+}
+
+func (m *callbackCapturingMeter) Int64ObservableCounter(name string, _ ...metric.Int64ObservableCounterOption) (metric.Int64ObservableCounter, error) {
+	return &namedInt64Counter{name: name}, nil
+}
+
+func (m *callbackCapturingMeter) Int64ObservableGauge(name string, _ ...metric.Int64ObservableGaugeOption) (metric.Int64ObservableGauge, error) {
+	return &namedInt64Gauge{name: name}, nil
 }
 
 func (m *callbackCapturingMeter) RegisterCallback(cb metric.Callback, _ ...metric.Observable) (metric.Registration, error) {
@@ -814,14 +832,27 @@ func TestRegister_MeterErrorPropagation(t *testing.T) {
 	}
 }
 
+type int64Observation struct {
+	name    string
+	isGauge bool
+	val     int64
+}
+
 type recordingObserver struct {
 	noop.Observer
 	int64Vals   []int64
+	int64Obs    []int64Observation
 	float64Vals []float64
 }
 
-func (o *recordingObserver) ObserveInt64(_ metric.Int64Observable, v int64, _ ...metric.ObserveOption) {
+func (o *recordingObserver) ObserveInt64(inst metric.Int64Observable, v int64, _ ...metric.ObserveOption) {
 	o.int64Vals = append(o.int64Vals, v)
+	switch typed := inst.(type) {
+	case *namedInt64Counter:
+		o.int64Obs = append(o.int64Obs, int64Observation{name: typed.name, isGauge: false, val: v})
+	case *namedInt64Gauge:
+		o.int64Obs = append(o.int64Obs, int64Observation{name: typed.name, isGauge: true, val: v})
+	}
 }
 
 func (o *recordingObserver) ObserveFloat64(_ metric.Float64Observable, v float64, _ ...metric.ObserveOption) {
@@ -1070,6 +1101,23 @@ func TestRegister_HighChurnMonotonicityAndGaugeInvariantsUnderRace(t *testing.T)
 	}
 }
 
+func expectedMaxGaugeValue(t *testing.T, name string) int64 {
+	t.Helper()
+	switch name {
+	case "lru.cache.size", "lru.cache.max_size":
+		return math.MaxInt64
+	case "lru.cache.entries",
+		"lru.cache.zero_weight_entries",
+		"lru.cache.deleted_since_compact",
+		"lru.cache.peak_entries",
+		"lru.cache.arena.nodes":
+		return int64(math.MaxInt)
+	default:
+		require.Failf(t, "unexpected int64 gauge", "metric %s", name)
+		return 0
+	}
+}
+
 // TestRegister_Uint64OverflowClampingAllInstruments verifies that when all 26 uint64
 // fields in lru.Stats are set to math.MaxUint64, every single int64 counter and gauge
 // data point emitted by otellru clamps safely and never wraps negative.
@@ -1121,8 +1169,9 @@ func TestRegister_Uint64OverflowClampingAllInstruments(t *testing.T) {
 	}
 
 	// Act & Assert 1: Verify directly via callbackCapturingMeter that otellru's uint64ToCounterInt64 clamps
-	// cumulative counters to (1<<63)-1024 (avoiding OTel SDK float64 precision wrap in sum.go)
-	// and uint64ToInt64 clamps gauges to math.MaxInt64 (never wrapping negative).
+	// cumulative counters to (1<<63)-1024 (avoiding OTel SDK float64 precision wrap in sum.go),
+	// uint64ToInt64 clamps uint64-backed gauges to math.MaxInt64, and clampNonNegativeInt64 preserves
+	// int-backed gauges at int64(math.MaxInt) (never wrapping negative on 32-bit or 64-bit).
 	const maxClampedCounter = int64((uint64(1) << 63) - 1024)
 	capturingMeter := &callbackCapturingMeter{}
 	regDirect, err := otellru.Register(stub, otellru.WithMeter(capturingMeter), otellru.WithName("overflow-direct"))
@@ -1131,10 +1180,14 @@ func TestRegister_Uint64OverflowClampingAllInstruments(t *testing.T) {
 
 	recObs := &recordingObserver{}
 	require.NoError(t, capturingMeter.cb(context.Background(), recObs))
-	require.Len(t, recObs.int64Vals, 38, "all 38 int64 observations must be recorded")
-	for idx, v := range recObs.int64Vals {
-		assert.True(t, v == maxClampedCounter || v == math.MaxInt64,
-			"observation %d (%d) must clamp to maxClampedCounter or MaxInt64", idx, v)
+	require.Len(t, recObs.int64Obs, 38, "all 38 int64 observations must be recorded")
+	for idx, obs := range recObs.int64Obs {
+		if obs.isGauge {
+			expected := expectedMaxGaugeValue(t, obs.name)
+			assert.Equal(t, expected, obs.val, "gauge observation %d (%s) must equal %d", idx, obs.name, expected)
+		} else {
+			assert.Equal(t, maxClampedCounter, obs.val, "counter observation %d (%s) must clamp to maxClampedCounter", idx, obs.name)
+		}
 	}
 	require.Len(t, recObs.float64Vals, 1)
 	assert.InDelta(t, 1.0, recObs.float64Vals[0], 1e-9)
@@ -1164,9 +1217,11 @@ func TestRegister_Uint64OverflowClampingAllInstruments(t *testing.T) {
 				assert.Equal(t, maxClampedCounter, dp.Value, "counter %s must clamp to maxClampedCounter", name)
 			}
 		case metricdata.Gauge[int64]:
+			require.NotEmpty(t, data.DataPoints, "gauge %s must emit data points", name)
+			expected := expectedMaxGaugeValue(t, name)
 			for _, dp := range data.DataPoints {
 				totalInt64Points++
-				assert.Equal(t, int64(math.MaxInt64), dp.Value, "gauge %s must equal MaxInt64", name)
+				assert.Equal(t, expected, dp.Value, "gauge %s must equal %d", name, expected)
 			}
 		case metricdata.Gauge[float64]:
 			for _, dp := range data.DataPoints {
@@ -1301,4 +1356,88 @@ func TestRegister_ShardedCacheTelemetryAndZeroAllocScrape(t *testing.T) {
 		_ = capturingMeter.cb(context.Background(), obs)
 	})
 	assert.Zero(t, allocs, "scraping a sharded cache via otellru must allocate 0 B/op")
+}
+
+func scrapeEvictedWeightByReason(t *testing.T, reader *sdkmetric.ManualReader, cacheName, backendAttr, reason string) int64 {
+	t.Helper()
+	metricsByName := collectMetricsByName(t, reader, otellru.ScopeName)
+	weightPts := requireInt64SumPoints(t, metricsByName["lru.cache.evicted_weight"], "{weight}")
+	set := attribute.NewSet(
+		attribute.String("cache.name", cacheName),
+		attribute.String("cache.backend", backendAttr),
+		attribute.String("reason", reason),
+	)
+	val, ok := weightPts[set]
+	require.True(t, ok, "expected evicted_weight point for backend=%s reason=%s", backendAttr, reason)
+	return val
+}
+
+func TestRegister_EvictedWeightMonotonicSaturation(t *testing.T) {
+	const (
+		maxClampedCounter = int64((uint64(1) << 63) - 1024)
+		hugeWeight        = math.MaxUint64/2 + 100
+		cacheName         = "evicted-weight-sat"
+	)
+
+	backends := []struct {
+		name        string
+		backend     lru.Backend
+		backendAttr string
+	}{
+		{name: "MapCache", backend: lru.BackendMap, backendAttr: "map"},
+		{name: "RadixCache", backend: lru.BackendRadix, backendAttr: "radix"},
+		{name: "ArenaRadixCache", backend: lru.BackendArenaRadix, backendAttr: "arena_radix"},
+	}
+
+	for _, b := range backends {
+		t.Run(b.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			t.Cleanup(func() {
+				_ = mp.Shutdown(context.Background())
+			})
+
+			cache := lru.New[weightedItem](
+				math.MaxUint64,
+				lru.WithBackend(b.backend),
+				lru.WithWeigher(itemWeigher),
+				lru.WithInvariantChecking(true),
+				lru.WithPressureFunc(func() float64 { return 0.0 }),
+			)
+			reg, err := otellru.Register(cache, otellru.WithMeterProvider(mp), otellru.WithName(cacheName))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = reg.Unregister() })
+
+			// 1st capacity eviction: EvictedWeightCapacity == hugeWeight > maxClampedCounter.
+			_, err = cache.Put("k1", weightedItem{id: 1, weight: hugeWeight})
+			require.NoError(t, err)
+			ev1, err := cache.Put("k2", weightedItem{id: 2, weight: hugeWeight})
+			require.NoError(t, err)
+			require.Len(t, ev1, 1)
+			assert.Equal(t, maxClampedCounter, scrapeEvictedWeightByReason(t, reader, cacheName, b.backendAttr, "capacity"))
+
+			// 2nd capacity eviction: EvictedWeightCapacity saturates at math.MaxUint64 instead of wrapping to 198.
+			ev2, err := cache.Put("k3", weightedItem{id: 3, weight: hugeWeight})
+			require.NoError(t, err)
+			require.Len(t, ev2, 1)
+			assert.Equal(t, uint64(math.MaxUint64), cache.Stats().EvictedWeightCapacity)
+			assert.Equal(t, maxClampedCounter, scrapeEvictedWeightByReason(t, reader, cacheName, b.backendAttr, "capacity"))
+
+			// Replace saturation across 2 scrapes.
+			require.NoError(t, cache.Replace("k3", weightedItem{id: 4, weight: hugeWeight}))
+			assert.Equal(t, maxClampedCounter, scrapeEvictedWeightByReason(t, reader, cacheName, b.backendAttr, "replaced"))
+			require.NoError(t, cache.Replace("k3", weightedItem{id: 5, weight: hugeWeight}))
+			assert.Equal(t, uint64(math.MaxUint64), cache.Stats().EvictedWeightReplaced)
+			assert.Equal(t, maxClampedCounter, scrapeEvictedWeightByReason(t, reader, cacheName, b.backendAttr, "replaced"))
+
+			// DeletePrefix("") clear saturation across 2 scrapes.
+			cache.DeletePrefix("")
+			assert.Equal(t, maxClampedCounter, scrapeEvictedWeightByReason(t, reader, cacheName, b.backendAttr, "deleted"))
+			_, err = cache.Put("k4", weightedItem{id: 6, weight: hugeWeight})
+			require.NoError(t, err)
+			cache.DeletePrefix("")
+			assert.Equal(t, uint64(math.MaxUint64), cache.Stats().EvictedWeightDeleted)
+			assert.Equal(t, maxClampedCounter, scrapeEvictedWeightByReason(t, reader, cacheName, b.backendAttr, "deleted"))
+		})
+	}
 }

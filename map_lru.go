@@ -196,7 +196,7 @@ func (c *mapCache[V]) notifyEvict(evictQ *evictCallbackQueue[V], key string, val
 
 func (c *mapCache[V]) notifyReplaced(evictQ *evictCallbackQueue[V], key string, oldValue V, oldSize uint64) {
 	c.evictionsReplaced++
-	c.evictedWeightReplaced += oldSize
+	c.evictedWeightReplaced = saturatingAddUint64(c.evictedWeightReplaced, oldSize)
 	if c.onEvictValue != nil || c.onEvictEntry != nil {
 		evictQ.enqueue(key, oldValue, EvictionReasonReplaced)
 	}
@@ -436,6 +436,7 @@ func (c *mapCache[V]) Put(key string, value V) ([]V, error) {
 	if ok {
 		evictedValues, reclaimedPrePut = c.updateExistingOnPutLocked(&evictQ, e, value, valueSize, sizeBefore, pressure)
 	} else {
+		prevZeroWatermark, prevLenWatermark := c.lastReclaimedZeroCount, c.lastReclaimedLen
 		var recycledEntry *entry[V]
 		// Evict prior to adding new entry if valueSize would exceed remaining capacity (prevents uint64 overflow).
 		for c.shouldEvictPreInsertOnPut(valueSize, c.maxSize, c.currentSize, c.entries.Len(), evictedPrePut) && c.entries.Len() > 0 {
@@ -462,6 +463,9 @@ func (c *mapCache[V]) Put(key string, value V) ([]V, error) {
 		c.putInserted++
 		c.onEntryPut(c.entries.Len(), valueSize)
 		c.currentSize += valueSize
+		if valueSize == 0 && evictedPrePut {
+			c.reconcileZeroPutWatermarksAfterEvict(prevZeroWatermark, prevLenWatermark, c.entries.Len(), c.currentSize < sizeBefore)
+		}
 	}
 
 	if c.needsMutationReclaim(reclaimedPrePut, c.currentSize, sizeBefore, pressure) {
@@ -480,12 +484,12 @@ func (c *mapCache[V]) eraseEntryLocked(evictQ *evictCallbackQueue[V], e *entry[V
 	evictedKey := e.key
 	deletedEntry := e.value
 	evictedSize := e.size
-	c.onEntryDeleted(evictedSize)
 	c.currentSize -= evictedSize
 
 	delete(c.index, evictedKey)
 	c.dirtyIndex = true
 	c.entries.Remove(e)
+	c.onEntryDeleted(evictedSize, c.entries.Len())
 	var zero V
 	e.key = ""
 	e.value = zero
@@ -628,11 +632,12 @@ func (c *mapCache[V]) replaceResizeOrEvictLocked(evictQ *evictCallbackQueue[V], 
 		c.currentSize += sizeDelta
 		return evictedAny, false
 	}
-	if c.shouldEvictOnZeroWeightShrink(oldSize, newSize, c.maxSize) && c.entries.Back() != e {
+	hadZeroCap := c.shouldEvictOnZeroWeightShrink(oldSize, newSize, c.maxSize)
+	c.onEntrySizeUpdated(oldSize, newSize)
+	if hadZeroCap && c.entries.Back() != e {
 		c.evictOne(evictQ)
 		evictedAny = true
 	}
-	c.onEntrySizeUpdated(oldSize, newSize)
 	c.currentSize -= oldSize - newSize
 	return evictedAny, false
 }
@@ -677,7 +682,7 @@ func (c *mapCache[V]) Replace(key string, value V) error {
 	c.replaceUpdated++
 	c.notifyReplaced(&evictQ, e.key, oldValue, oldSize)
 
-	reclaimedPreUpdate := c.shouldReclaimSingleSurvivorOnMutation(c.entries.Len(), c.dirtyIndex, false, evictedAny, c.currentSize, sizeBefore, pressure)
+	reclaimedPreUpdate := c.shouldReclaimSingleSurvivorOnMutation(c.entries.Len(), c.hasSlackLocked(), false, evictedAny, c.currentSize, sizeBefore, pressure)
 	if c.needsMutationReclaim(reclaimedPreUpdate, c.currentSize, sizeBefore, pressure) {
 		c.finishMutationReclaimLocked(&evictQ, nil, e, reclaimedPreUpdate, false, sizeBefore, sampledEpoch, pressure)
 	}
@@ -700,10 +705,10 @@ func (c *mapCache[V]) deleteAllPrefixLocked(evictQ *evictCallbackQueue[V], sampl
 	}
 	hadDirtySlack := c.dirtyIndex || c.peakEntryLen > minPeakSlackEntries || c.deletedSinceCompact > 0
 	hadReclaimable := c.currentSize > 0 || hadDirtySlack
-	c.deletedSinceCompact += c.entries.Len()
+	c.deletedSinceCompact = saturatingAddInt(c.deletedSinceCompact, c.entries.Len())
 	hadCompactionSlack := c.hasEmptyDeleteSlack(false)
 	c.evictionsDeleted += uint64(c.entries.Len())
-	c.evictedWeightDeleted += c.currentSize
+	c.evictedWeightDeleted = saturatingAddUint64(c.evictedWeightDeleted, c.currentSize)
 	hasEvictCB := c.onEvictValue != nil || c.onEvictEntry != nil
 	var zero V
 	for e := c.entries.Front(); e != nil; {

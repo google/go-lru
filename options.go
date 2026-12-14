@@ -17,6 +17,7 @@ package lru
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"reflect"
 	"runtime/metrics"
 	"sync"
@@ -548,19 +549,30 @@ func WithShardFunc(fn ShardFunc) Option {
 	}
 }
 
+func sampleUint64(s metrics.Sample) (uint64, bool) {
+	if s.Value.Kind() != metrics.KindUint64 {
+		return 0, false
+	}
+	return s.Value.Uint64(), true
+}
+
 // DefaultRuntimePressureFunc returns a lock-free, zero-allocation, STW-free PressureFunc backed by runtime/metrics.
 // It compares active Go runtime memory (/memory/classes/total:bytes - (/memory/classes/heap/released:bytes + /memory/classes/heap/free:bytes))
 // against memoryBudget (if > 0) or /gc/gomemlimit:bytes (if configured < math.MaxInt64).
+// When memoryBudget == 0 and GOMEMLIMIT is set to 0 (the strictest runtime memory limit), it returns +Inf.
 func DefaultRuntimePressureFunc(memoryBudget uint64) PressureFunc {
 	return func() float64 {
 		limitBytes := memoryBudget
 		if limitBytes == 0 {
 			limitSample := gomemlimitSamplePool.Get()
 			metrics.Read(limitSample[:])
-			gomemlimit := limitSample[0].Value.Uint64()
+			gomemlimit, ok := sampleUint64(limitSample[0])
 			gomemlimitSamplePool.Put(limitSample)
-			if gomemlimit == 0 || gomemlimit >= uint64(math.MaxInt64) {
+			if !ok || gomemlimit >= uint64(math.MaxInt64) {
 				return 0.0
+			}
+			if gomemlimit == 0 {
+				return math.Inf(1)
 			}
 			limitBytes = gomemlimit
 		}
@@ -568,16 +580,19 @@ func DefaultRuntimePressureFunc(memoryBudget uint64) PressureFunc {
 		samples := metricsSamplePool.Get()
 		metrics.Read(samples[:])
 
-		totalBytes := samples[0].Value.Uint64()
-		releasedBytes := samples[1].Value.Uint64()
-		heapFreeBytes := samples[2].Value.Uint64()
-		heapObjectsBytes := samples[3].Value.Uint64()
+		totalBytes, ok0 := sampleUint64(samples[0])
+		releasedBytes, ok1 := sampleUint64(samples[1])
+		heapFreeBytes, ok2 := sampleUint64(samples[2])
+		heapObjectsBytes, ok3 := sampleUint64(samples[3])
 		metricsSamplePool.Put(samples)
 
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			return 0.0
+		}
+
 		var usedBytes uint64
-		reclaimedOrFree := releasedBytes + heapFreeBytes
-		if totalBytes > reclaimedOrFree {
-			usedBytes = totalBytes - reclaimedOrFree
+		if totalBytes > releasedBytes && totalBytes-releasedBytes > heapFreeBytes {
+			usedBytes = totalBytes - releasedBytes - heapFreeBytes
 		} else {
 			usedBytes = heapObjectsBytes
 		}
@@ -720,4 +735,22 @@ func ApplyOptions(opts ...Option) Options {
 	options.EvictionRetentionRatio = normalizeRetentionRatio(options.EvictionRetentionRatio)
 	normalizeCallbacks(&options)
 	return options
+}
+
+func saturatingAddInt(a, b int) int {
+	if b <= 0 {
+		return a
+	}
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
+func saturatingAddUint64(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return math.MaxUint64
+	}
+	return sum
 }

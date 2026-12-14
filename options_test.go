@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
@@ -1620,5 +1621,96 @@ func TestCache_OnEvictZeroKeyReconstructionAllocs(t *testing.T) {
 		assert.Equal(t, "target_key", gotKey)
 		assert.NotSame(t, unsafe.StringData(subKey), unsafe.StringData(gotKey), "MapCache Delete must not alias initial caller key buffer")
 		assert.NotSame(t, unsafe.StringData(subKey2), unsafe.StringData(gotKey), "MapCache Delete must pass cloned entry.key")
+	})
+}
+
+func TestOptions_DefaultRuntimePressureSampleSafety(t *testing.T) {
+	t.Run("SampleUint64RejectsNonUint64Kinds", func(t *testing.T) {
+		v, ok := sampleUint64(metrics.Sample{Name: "/invalid"})
+		assert.False(t, ok)
+		assert.Zero(t, v)
+	})
+
+	t.Run("DefaultRuntimePressureFuncReturnsBoundedValue", func(t *testing.T) {
+		p := DefaultRuntimePressureFunc(1 << 30)()
+		assert.False(t, math.IsNaN(p))
+		assert.False(t, math.IsInf(p, 0))
+		assert.GreaterOrEqual(t, p, 0.0)
+	})
+}
+
+func TestDefaultRuntimePressureFunc_ZeroGOMEMLIMIT(t *testing.T) {
+	keys := [10]string{"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"}
+
+	t.Run("ProbeReturnsPosInfWithZeroAllocs", func(t *testing.T) {
+		prev := debug.SetMemoryLimit(-1)
+		defer debug.SetMemoryLimit(prev)
+
+		debug.SetMemoryLimit(0)
+		probe := DefaultRuntimePressureFunc(0)
+		p := probe()
+		assert.True(t, math.IsInf(p, 1), "GOMEMLIMIT=0 must report +Inf critical pressure")
+		assert.InDelta(t, 0.0, testing.AllocsPerRun(50, func() {
+			_ = probe()
+		}), 1e-9)
+	})
+
+	t.Run("CacheSanitizesPosInfAndShedsOnEvaluateMemoryPressure", func(t *testing.T) {
+		prev := debug.SetMemoryLimit(-1)
+		defer debug.SetMemoryLimit(prev)
+
+		debug.SetMemoryLimit(0)
+		cache := New[int](10, WithInvariantChecking(true))
+		pa, ok := cache.(PressureAwareCache[int])
+		require.True(t, ok)
+
+		// Populate entries while unbounded so Put does not shed inline before EvaluateMemoryPressure.
+		debug.SetMemoryLimit(math.MaxInt64)
+		for i, k := range keys {
+			ev, err := cache.Put(k, i)
+			require.NoError(t, err)
+			assert.Empty(t, ev)
+		}
+		require.Equal(t, 10, cache.Stats().Len)
+
+		debug.SetMemoryLimit(0)
+		evicted := pa.EvaluateMemoryPressure()
+
+		assert.Len(t, evicted, 5)
+		st := cache.Stats()
+		assert.False(t, math.IsNaN(st.MemoryPressure), "Stats().MemoryPressure must not be NaN")
+		assert.False(t, math.IsInf(st.MemoryPressure, 0), "Stats().MemoryPressure must be finite")
+		assert.GreaterOrEqual(t, st.MemoryPressure, DefaultEvictionThreshold)
+		assert.Equal(t, 5, st.Len)
+		assert.Equal(t, uint64(5), st.EvictionsPressure)
+		assert.Equal(t, uint64(1), st.PressureShedsExplicit)
+	})
+
+	t.Run("CacheCreatedAndPopulatedUnderZeroGOMEMLIMITShedsInlineAndStaysFinite", func(t *testing.T) {
+		prev := debug.SetMemoryLimit(-1)
+		defer debug.SetMemoryLimit(prev)
+
+		debug.SetMemoryLimit(0)
+		cache := New[int](10, WithInvariantChecking(true))
+		pa, ok := cache.(PressureAwareCache[int])
+		require.True(t, ok)
+
+		var totalEvicted int
+		for i, k := range keys {
+			ev, err := cache.Put(k, i)
+			require.NoError(t, err)
+			totalEvicted += len(ev)
+		}
+		assert.Equal(t, 5, totalEvicted)
+
+		evAfter := pa.EvaluateMemoryPressure()
+		assert.Empty(t, evAfter)
+
+		st := cache.Stats()
+		assert.False(t, math.IsNaN(st.MemoryPressure), "Stats().MemoryPressure must not be NaN")
+		assert.False(t, math.IsInf(st.MemoryPressure, 0), "Stats().MemoryPressure must be finite")
+		assert.GreaterOrEqual(t, st.MemoryPressure, DefaultEvictionThreshold)
+		assert.Equal(t, 5, st.Len)
+		assert.Equal(t, uint64(5), st.EvictionsPressure)
 	})
 }

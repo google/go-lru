@@ -1261,3 +1261,103 @@ func TestZeroAllocHotPathsAndStatsAcrossBackends(t *testing.T) {
 		})
 	}
 }
+
+func TestMapCache_DeletedSinceCompactSaturation(t *testing.T) {
+	t.Run("EvictionsAndCompact", func(t *testing.T) {
+		c := NewMapCache[int](
+			4,
+			WithInvariantChecking(true),
+			WithPressureFunc(func() float64 { return 0.0 }),
+		).(*mapCache[int])
+
+		for i := range 4 {
+			_, err := c.Put(fmt.Sprintf("k%d", i), i)
+			require.NoError(t, err)
+		}
+
+		c.mu.Lock()
+		c.deletedSinceCompact = math.MaxInt - 1
+		c.mu.Unlock()
+
+		ev1, err := c.Put("k4", 4)
+		require.NoError(t, err)
+		require.Len(t, ev1, 1)
+		assert.Equal(t, math.MaxInt, c.Stats().DeletedSinceCompact)
+
+		ev2, err := c.Put("k5", 5)
+		require.NoError(t, err)
+		require.Len(t, ev2, 1)
+		assert.Equal(t, math.MaxInt, c.Stats().DeletedSinceCompact)
+
+		c.mu.Lock()
+		hasSlack := c.hasSlackLocked()
+		churnActive := c.shouldAutoCompactMap(c.dirtyIndex, false, c.entries.Len())
+		require.NotPanics(t, func() { c.checkInvariants() })
+		c.mu.Unlock()
+		assert.True(t, hasSlack, "hasSlackLocked must remain true when deletedSinceCompact saturates at MaxInt")
+		assert.True(t, churnActive, "churn compaction must remain active when deletedSinceCompact saturates at MaxInt")
+
+		c.Compact()
+		st := c.Stats()
+		assert.Zero(t, st.DeletedSinceCompact)
+		assert.Equal(t, uint64(1), st.CompactionsExplicit)
+		assert.Equal(t, 4, st.Len)
+	})
+
+	t.Run("DeletePrefixAllBulkSaturation", func(t *testing.T) {
+		c := NewMapCache[int](
+			4,
+			WithInvariantChecking(true),
+			WithPressureFunc(func() float64 { return 0.0 }),
+		).(*mapCache[int])
+
+		for i := range 4 {
+			_, err := c.Put(fmt.Sprintf("k%d", i), i)
+			require.NoError(t, err)
+		}
+
+		c.mu.Lock()
+		c.deletedSinceCompact = math.MaxInt - 1
+		c.mu.Unlock()
+
+		require.NotPanics(t, func() { c.DeletePrefix("") })
+		st := c.Stats()
+		assert.Zero(t, st.Len)
+		assert.Zero(t, st.DeletedSinceCompact)
+		assert.Equal(t, uint64(1), st.CompactionsAutoSlack, "bulk DeletePrefix(\"\") must saturate deletedSinceCompact and preserve churn compaction")
+	})
+
+	t.Run("DeletePrefixPartialSaturation", func(t *testing.T) {
+		c := NewMapCache[int](
+			5,
+			WithInvariantChecking(true),
+			WithPressureFunc(func() float64 { return 0.0 }),
+		).(*mapCache[int])
+
+		for _, key := range []string{"a/1", "a/2", "a/3", "b/1", "b/2"} {
+			_, err := c.Put(key, 1)
+			require.NoError(t, err)
+		}
+
+		c.mu.Lock()
+		c.deletedSinceCompact = math.MaxInt - 1
+		c.mu.Unlock()
+
+		require.NotPanics(t, func() { c.DeletePrefix("a/") })
+		assert.Equal(t, math.MaxInt, c.Stats().DeletedSinceCompact)
+
+		c.mu.Lock()
+		hasSlack := c.hasSlackLocked()
+		churnActive := c.shouldAutoCompactMap(c.dirtyIndex, false, c.entries.Len())
+		require.NotPanics(t, func() { c.checkInvariants() })
+		c.mu.Unlock()
+		assert.True(t, hasSlack)
+		assert.True(t, churnActive)
+
+		c.Compact()
+		st := c.Stats()
+		assert.Zero(t, st.DeletedSinceCompact)
+		assert.Equal(t, uint64(1), st.CompactionsExplicit)
+		assert.Equal(t, 2, st.Len)
+	})
+}

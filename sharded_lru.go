@@ -390,10 +390,10 @@ func addShardStats(dst, src *Stats) {
 	dst.EvictionsPressure += src.EvictionsPressure
 	dst.EvictionsDeleted += src.EvictionsDeleted
 	dst.EvictionsReplaced += src.EvictionsReplaced
-	dst.EvictedWeightCapacity += src.EvictedWeightCapacity
-	dst.EvictedWeightPressure += src.EvictedWeightPressure
-	dst.EvictedWeightDeleted += src.EvictedWeightDeleted
-	dst.EvictedWeightReplaced += src.EvictedWeightReplaced
+	dst.EvictedWeightCapacity = saturatingAddUint64(dst.EvictedWeightCapacity, src.EvictedWeightCapacity)
+	dst.EvictedWeightPressure = saturatingAddUint64(dst.EvictedWeightPressure, src.EvictedWeightPressure)
+	dst.EvictedWeightDeleted = saturatingAddUint64(dst.EvictedWeightDeleted, src.EvictedWeightDeleted)
+	dst.EvictedWeightReplaced = saturatingAddUint64(dst.EvictedWeightReplaced, src.EvictedWeightReplaced)
 
 	dst.CurrentSize += src.CurrentSize
 	dst.MaxSize += src.MaxSize
@@ -416,8 +416,8 @@ func addShardStats(dst, src *Stats) {
 	dst.PressureShedsInline += src.PressureShedsInline
 	dst.PressureShedsExplicit += src.PressureShedsExplicit
 
-	dst.DeletedSinceCompact += src.DeletedSinceCompact
-	dst.PeakEntryLen += src.PeakEntryLen
+	dst.DeletedSinceCompact = saturatingAddInt(dst.DeletedSinceCompact, src.DeletedSinceCompact)
+	dst.PeakEntryLen = saturatingAddInt(dst.PeakEntryLen, src.PeakEntryLen)
 	dst.ArenaLiveNodes += src.ArenaLiveNodes
 	dst.ArenaFreeNodes += src.ArenaFreeNodes
 	dst.ArenaUnallocatedCap += src.ArenaUnallocatedCap

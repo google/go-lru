@@ -57,9 +57,30 @@ const (
 	// minHashSlotsCap is the minimum power-of-two capacity of the open-addressed hashSlots table.
 	minHashSlotsCap = 16
 
+	// maxHashSlotsCapShift is 32 on 64-bit (4,294,967,296 slots, the maximum power-of-two
+	// whose cap-1 fits in uint32 hashMask) and 27 on 32-bit (134,217,728 slots * 8B = 1 GiB).
+	maxHashSlotsCapShift = 27 + 5*((bits.UintSize-32)/32)
+	// maxHashSlotsCap is the maximum power-of-two capacity of hashSlots.
+	maxHashSlotsCap = uint64(1) << maxHashSlotsCapShift
+	// maxHashSlotsEntries is the maximum number of entries that fits in maxHashSlotsCap
+	// at the 4/5 load factor without truncating uint32 hashMask.
+	maxHashSlotsEntries = int((maxHashSlotsCap * 4) / 5)
+
 	// maxPrefixArenaBytes is the maximum byte capacity of prefixArena so 32-bit prefixOff
-	// and prefixSpan offsets never overflow uint32.
-	maxPrefixArenaBytes = math.MaxUint32
+	// and prefixSpan offsets never overflow uint32 and slice lengths never overflow int
+	// on either 32-bit or 64-bit platforms.
+	maxPrefixArenaBytes = math.MaxInt & math.MaxUint32
+
+	// maxPrefixMergeHeadroom reserves enough bytes below maxPrefixArenaBytes during multi-entry
+	// Put eviction checks so arbitrary subsequent Delete/evictOne small+small->large prefix
+	// merges (+4B header per >=65,535B of small prefixes) never push livePrefixBytes past
+	// maxPrefixArenaBytes.
+	maxPrefixMergeHeadroom = (uint64(maxPrefixArenaBytes) / uint64(largePrefixSentinel)) * 4
+
+	// maxPrefixPreInsertLimit is the maximum combined livePrefixBytes + keyLen allowed before
+	// inserting a new key into a non-empty cache (leaving 12B for split/leaf large headers
+	// plus maxPrefixMergeHeadroom for future Delete/evictOne small+small->large merges).
+	maxPrefixPreInsertLimit = uint64(maxPrefixArenaBytes) - 12 - maxPrefixMergeHeadroom
 )
 
 // arenaHashSlot represents an 8-byte slot in the open-addressed flat hash table.
@@ -215,6 +236,12 @@ func (c *arenaRadix[V]) exposeDepth1PrefixIfNeeded(nodeID uint32) {
 	if c.nodes[nodeID].parent == c.root && c.nodes[nodeID].prefixLen > 0 && !c.prefixExposed.Load() {
 		c.prefixExposed.Store(true)
 	}
+}
+
+// clearFreePrefixSpansLocked clears all tracked free prefix spans and resets the count.
+func (c *arenaRadix[V]) clearFreePrefixSpansLocked() {
+	clear(c.freePrefixSpans[:c.freePrefixCount])
+	c.freePrefixCount = 0
 }
 
 // removeFreePrefixSpanAtLocked removes the free prefix span at idx by swapping in the last element.
@@ -415,22 +442,30 @@ func (c *arenaRadix[V]) clearNodePrefix(nodeID uint32) {
 	c.releasePrefixSpanLocked(off, pLen, isLarge, flags)
 }
 
+func cappedPrefixArenaCap(minCap, doubled uint64) int {
+	if minCap > uint64(maxPrefixArenaBytes) {
+		panic("arena radix prefix capacity exceeded limit")
+	}
+	newCap := min(max(doubled, minCap, 64), uint64(maxPrefixArenaBytes))
+	return int(newCap)
+}
+
 // ensurePrefixArenaCap ensures c.prefixArena can accommodate needed additional bytes without
 // exceeding maxPrefixArenaBytes, compacting dead spans when beneficial or reallocating via
 // growPrefixArenaNoCompactLocked so cap(c.prefixArena) >= len(c.prefixArena)+needed on return.
 func (c *arenaRadix[V]) ensurePrefixArenaCap(needed int) {
-	if uint64(len(c.prefixArena))+uint64(needed) > uint64(maxPrefixArenaBytes) {
-		if c.livePrefixBytes < len(c.prefixArena) {
+	if needed < 0 || uint64(len(c.prefixArena))+uint64(needed) > uint64(maxPrefixArenaBytes) {
+		if needed >= 0 && c.livePrefixBytes < len(c.prefixArena) && uint64(c.livePrefixBytes)+uint64(needed) <= uint64(maxPrefixArenaBytes) {
 			c.compactPrefixArenaLocked(needed)
 		}
-		if uint64(len(c.prefixArena))+uint64(needed) > uint64(maxPrefixArenaBytes) {
+		if needed < 0 || uint64(len(c.prefixArena))+uint64(needed) > uint64(maxPrefixArenaBytes) {
 			panic("arena radix prefix capacity exceeded limit")
 		}
 	}
 	if len(c.prefixArena)+needed <= cap(c.prefixArena) {
 		return
 	}
-	if c.livePrefixBytes < len(c.prefixArena) && (c.prefixExposed.Load() || c.livePrefixBytes*2 <= len(c.prefixArena)) {
+	if c.livePrefixBytes < len(c.prefixArena) && (c.prefixExposed.Load() || uint64(c.livePrefixBytes)*2 <= uint64(len(c.prefixArena))) {
 		c.compactPrefixArenaLocked(needed)
 		return
 	}
@@ -440,10 +475,8 @@ func (c *arenaRadix[V]) ensurePrefixArenaCap(needed int) {
 // growPrefixArenaNoCompactLocked reallocates c.prefixArena to accommodate needed additional bytes
 // without compacting or relocating existing offsets.
 func (c *arenaRadix[V]) growPrefixArenaNoCompactLocked(needed int) {
-	newCap := max(cap(c.prefixArena)*2, len(c.prefixArena)+needed, 64)
-	if uint64(newCap) > uint64(maxPrefixArenaBytes) {
-		newCap = int(maxPrefixArenaBytes)
-	}
+	minCap := uint64(len(c.prefixArena)) + uint64(needed)
+	newCap := cappedPrefixArenaCap(minCap, uint64(cap(c.prefixArena))*2)
 	grown := make([]byte, len(c.prefixArena), newCap)
 	copy(grown, c.prefixArena)
 	c.prefixArena = grown
@@ -571,9 +604,99 @@ func (c *arenaRadix[V]) setNodePrefixFromArenaSliceLocked(nodeID, srcOff uint32,
 	c.livePrefixBytes += needed
 }
 
+func prefixSpanBytes(pLen int) int {
+	if pLen >= int(largePrefixSentinel) {
+		return pLen + 4
+	}
+	return pLen
+}
+
+func exceedsTransientPrefixLimit(livePrefixBytes int, neededTotal, limit uint64) bool {
+	return neededTotal > limit || uint64(livePrefixBytes)+neededTotal > limit
+}
+
+func appendPrefixBytesToArena(arena, src []byte) ([]byte, uint32, uint16) {
+	pLen := len(src)
+	if pLen >= int(largePrefixSentinel) {
+		var hdr [4]byte
+		binary.LittleEndian.PutUint32(hdr[:], uint32(pLen))
+		arena = append(arena, hdr[:]...)
+		off := uint32(len(arena))
+		arena = append(arena, src...)
+		return arena, off, largePrefixSentinel
+	}
+	off := uint32(len(arena))
+	arena = append(arena, src...)
+	return arena, off, uint16(pLen)
+}
+
+// rebuildPrefixArenaWithSplitLocked rebuilds c.prefixArena in a single pass while splitting
+// childID's prefix into splitNodeID ([:lcp]) and childID ([lcp:]), avoiding transient 2x
+// capacity spikes near maxPrefixArenaBytes and leaving the old backing slice untouched so
+// previously exposed zero-copy strings remain immutable.
+func (c *arenaRadix[V]) rebuildPrefixArenaWithSplitLocked(childID, splitNodeID uint32, lcp, remLen, needed1, needed2 int) {
+	oldOff := c.nodes[childID].prefixOff
+	oldLen := lcp + remLen
+	oldSpanLen := uint64(oldLen)
+	if c.nodes[childID].prefixLen == largePrefixSentinel {
+		oldSpanLen += 4
+	}
+	neededTotal := uint64(needed1) + uint64(needed2)
+	if uint64(c.livePrefixBytes) < oldSpanLen {
+		panic("arena radix prefix capacity exceeded limit")
+	}
+	postLive := uint64(c.livePrefixBytes) - oldSpanLen + neededTotal
+	newCap := cappedPrefixArenaCap(postLive, postLive)
+
+	oldArena := c.prefixArena
+	oldSlice := oldArena[oldOff : oldOff+uint32(oldLen)]
+	newArena := make([]byte, 0, newCap)
+	newArena, liveBytes := c.copyLivePrefixesExceptLocked(newArena, childID, splitNodeID)
+
+	newArena, splitOff, splitLen := appendPrefixBytesToArena(newArena, oldSlice[:lcp])
+	splitNode := &c.nodes[splitNodeID]
+	splitNode.prefixOff = splitOff
+	splitNode.prefixLen = splitLen
+	splitNode.firstByte = oldSlice[0]
+	splitNode.prefixFlags &^= prefixFlagPinned
+	liveBytes += needed1
+
+	newArena, childOff, childLen := appendPrefixBytesToArena(newArena, oldSlice[lcp:])
+	childNode := &c.nodes[childID]
+	childNode.prefixOff = childOff
+	childNode.prefixLen = childLen
+	childNode.firstByte = oldSlice[lcp]
+	childNode.prefixFlags &^= prefixFlagPinned
+	liveBytes += needed2
+
+	c.installPrefixArenaLocked(newArena, liveBytes)
+}
+
+func (c *arenaRadix[V]) splitNodePrefixSlowWithLimitLocked(childID, splitNodeID uint32, oldLen, lcp, remLen int, wasLarge bool, limit uint64) {
+	needed1 := prefixSpanBytes(lcp)
+	needed2 := prefixSpanBytes(remLen)
+	neededTotal := uint64(needed1) + uint64(needed2)
+	if exceedsTransientPrefixLimit(c.livePrefixBytes, neededTotal, limit) {
+		c.rebuildPrefixArenaWithSplitLocked(childID, splitNodeID, lcp, remLen, needed1, needed2)
+		return
+	}
+	c.ensurePrefixArenaCap(int(neededTotal))
+	oldOff := c.nodes[childID].prefixOff
+	oldFlags := c.nodes[childID].prefixFlags
+
+	c.nodes[childID].prefixOff = 0
+	c.nodes[childID].prefixLen = 0
+	c.nodes[childID].firstByte = 0
+	c.nodes[childID].prefixFlags &^= prefixFlagPinned
+	c.setNodePrefixFromArenaSliceLocked(splitNodeID, oldOff, lcp)
+	c.setNodePrefixFromArenaSliceLocked(childID, oldOff+uint32(lcp), remLen)
+	c.releasePrefixSpanLocked(oldOff, oldLen, wasLarge, oldFlags)
+}
+
 // splitNodePrefixLocked splits childID's prefix at lcp between splitNodeID ([:lcp]) and childID ([lcp:]).
 // It operates in-place when both halves are < 65,535B (or when a large prefix is unpinned and only the
-// leading half is >= 65,535B), and otherwise pre-compacts via ensurePrefixArenaCap before copying.
+// leading half is >= 65,535B), and otherwise pre-compacts via ensurePrefixArenaCap or single-pass
+// rebuildPrefixArenaWithSplitLocked when transient bytes would exceed maxPrefixArenaBytes.
 func (c *arenaRadix[V]) splitNodePrefixLocked(childID, splitNodeID uint32, lcp int) {
 	oldLen := c.nodePrefixLen(childID)
 	remLen := oldLen - lcp
@@ -616,25 +739,7 @@ func (c *arenaRadix[V]) splitNodePrefixLocked(childID, splitNodeID uint32, lcp i
 		return
 	}
 
-	needed1 := lcp
-	if lcp >= int(largePrefixSentinel) {
-		needed1 += 4
-	}
-	needed2 := remLen
-	if remLen >= int(largePrefixSentinel) {
-		needed2 += 4
-	}
-	c.ensurePrefixArenaCap(needed1 + needed2)
-	oldOff = c.nodes[childID].prefixOff
-	oldFlags = c.nodes[childID].prefixFlags
-
-	c.nodes[childID].prefixOff = 0
-	c.nodes[childID].prefixLen = 0
-	c.nodes[childID].firstByte = 0
-	c.nodes[childID].prefixFlags &^= prefixFlagPinned
-	c.setNodePrefixFromArenaSliceLocked(splitNodeID, oldOff, lcp)
-	c.setNodePrefixFromArenaSliceLocked(childID, oldOff+uint32(lcp), remLen)
-	c.releasePrefixSpanLocked(oldOff, oldLen, wasLarge, oldFlags)
+	c.splitNodePrefixSlowWithLimitLocked(childID, splitNodeID, oldLen, lcp, remLen, wasLarge, uint64(maxPrefixArenaBytes))
 }
 
 // copyMergedPrefixBytesLocked allocates a span of size needed (from freePrefixSpans or by ensuring
@@ -659,6 +764,97 @@ func (c *arenaRadix[V]) copyMergedPrefixBytesLocked(currID, onlyChildID uint32, 
 	c.prefixArena = append(c.prefixArena, c.prefixArena[off1:int(off1)+len1]...)
 	c.prefixArena = append(c.prefixArena, c.prefixArena[off2:int(off2)+len2]...)
 	return newOff
+}
+
+// rebuildPrefixArenaWithMergeLocked rebuilds c.prefixArena in a single pass while merging
+// currID's and onlyChildID's prefixes into onlyChildID, avoiding transient 2x capacity
+// spikes near maxPrefixArenaBytes and leaving the old backing slice untouched so
+// previously exposed zero-copy strings remain immutable.
+func (c *arenaRadix[V]) rebuildPrefixArenaWithMergeLocked(currID, onlyChildID uint32, totalLen, needed int) {
+	len1 := c.nodePrefixLen(currID)
+	len2 := c.nodePrefixLen(onlyChildID)
+	off1 := c.nodes[currID].prefixOff
+	off2 := c.nodes[onlyChildID].prefixOff
+	oldSpan1 := uint64(len1)
+	if c.nodes[currID].prefixLen == largePrefixSentinel {
+		oldSpan1 += 4
+	}
+	oldSpan2 := uint64(len2)
+	if c.nodes[onlyChildID].prefixLen == largePrefixSentinel {
+		oldSpan2 += 4
+	}
+	oldTotal := oldSpan1 + oldSpan2
+	if uint64(c.livePrefixBytes) < oldTotal {
+		panic("arena radix prefix capacity exceeded limit")
+	}
+	postLive := uint64(c.livePrefixBytes) - oldTotal + uint64(needed)
+	newCap := cappedPrefixArenaCap(postLive, postLive)
+
+	oldArena := c.prefixArena
+	newArena := make([]byte, 0, newCap)
+	newArena, liveBytes := c.copyLivePrefixesExceptLocked(newArena, currID, onlyChildID)
+
+	if totalLen >= int(largePrefixSentinel) {
+		var hdr [4]byte
+		binary.LittleEndian.PutUint32(hdr[:], uint32(totalLen))
+		newArena = append(newArena, hdr[:]...)
+	}
+	newOff := uint32(len(newArena))
+	newArena = append(newArena, oldArena[off1:off1+uint32(len1)]...)
+	newArena = append(newArena, oldArena[off2:off2+uint32(len2)]...)
+	liveBytes += needed
+
+	curr := &c.nodes[currID]
+	curr.prefixOff = 0
+	curr.prefixLen = 0
+	curr.firstByte = 0
+	curr.prefixFlags = 0
+
+	onlyChild := &c.nodes[onlyChildID]
+	onlyChild.prefixOff = newOff
+	if totalLen >= int(largePrefixSentinel) {
+		onlyChild.prefixLen = largePrefixSentinel
+	} else {
+		onlyChild.prefixLen = uint16(totalLen)
+	}
+	onlyChild.firstByte = newArena[newOff]
+	onlyChild.prefixFlags &^= prefixFlagPinned
+
+	c.installPrefixArenaLocked(newArena, liveBytes)
+}
+
+func (c *arenaRadix[V]) mergeNodePrefixesSlowWithLimitLocked(currID, onlyChildID uint32, len1, len2, totalLen int, limit uint64) {
+	needed := prefixSpanBytes(totalLen)
+	if exceedsTransientPrefixLimit(c.livePrefixBytes, uint64(needed), limit) {
+		c.rebuildPrefixArenaWithMergeLocked(currID, onlyChildID, totalLen, needed)
+		return
+	}
+	newOff := c.copyMergedPrefixBytesLocked(currID, onlyChildID, len1, len2, totalLen, needed)
+
+	off1 := c.nodes[currID].prefixOff
+	off2 := c.nodes[onlyChildID].prefixOff
+	large1 := c.nodes[currID].prefixLen == largePrefixSentinel
+	large2 := c.nodes[onlyChildID].prefixLen == largePrefixSentinel
+	flags1 := c.nodes[currID].prefixFlags
+	flags2 := c.nodes[onlyChildID].prefixFlags
+
+	c.nodes[currID].prefixOff = 0
+	c.nodes[currID].prefixLen = 0
+	c.nodes[currID].firstByte = 0
+	c.nodes[currID].prefixFlags = 0
+
+	c.nodes[onlyChildID].prefixOff = newOff
+	if totalLen >= int(largePrefixSentinel) {
+		c.nodes[onlyChildID].prefixLen = largePrefixSentinel
+	} else {
+		c.nodes[onlyChildID].prefixLen = uint16(totalLen)
+	}
+	c.nodes[onlyChildID].firstByte = c.prefixArena[newOff]
+	c.nodes[onlyChildID].prefixFlags = flags2 &^ prefixFlagPinned
+	c.livePrefixBytes += needed
+
+	c.releasePrefixSpanLocked(off2, len2, large2, flags2)
+	c.releasePrefixSpanLocked(off1, len1, large1, flags1)
 }
 
 // mergeNodePrefixesLocked concatenates currID's prefix ahead of onlyChildID's prefix during
@@ -707,36 +903,7 @@ func (c *arenaRadix[V]) mergeNodePrefixesLocked(currID, onlyChildID uint32) {
 		return
 	}
 
-	needed := totalLen
-	if totalLen >= int(largePrefixSentinel) {
-		needed += 4
-	}
-	newOff := c.copyMergedPrefixBytesLocked(currID, onlyChildID, len1, len2, totalLen, needed)
-
-	off1 := c.nodes[currID].prefixOff
-	off2 := c.nodes[onlyChildID].prefixOff
-	large1 := c.nodes[currID].prefixLen == largePrefixSentinel
-	large2 := c.nodes[onlyChildID].prefixLen == largePrefixSentinel
-	flags1 := c.nodes[currID].prefixFlags
-	flags2 := c.nodes[onlyChildID].prefixFlags
-
-	c.nodes[currID].prefixOff = 0
-	c.nodes[currID].prefixLen = 0
-	c.nodes[currID].firstByte = 0
-	c.nodes[currID].prefixFlags = 0
-
-	c.nodes[onlyChildID].prefixOff = newOff
-	if totalLen >= int(largePrefixSentinel) {
-		c.nodes[onlyChildID].prefixLen = largePrefixSentinel
-	} else {
-		c.nodes[onlyChildID].prefixLen = uint16(totalLen)
-	}
-	c.nodes[onlyChildID].firstByte = c.prefixArena[newOff]
-	c.nodes[onlyChildID].prefixFlags = flags2 &^ prefixFlagPinned
-	c.livePrefixBytes += needed
-
-	c.releasePrefixSpanLocked(off2, len2, large2, flags2)
-	c.releasePrefixSpanLocked(off1, len1, large1, flags1)
+	c.mergeNodePrefixesSlowWithLimitLocked(currID, onlyChildID, len1, len2, totalLen, uint64(maxPrefixArenaBytes))
 }
 
 // arenaHashTag computes a non-zero 32-bit signature from a 64-bit maphash.
@@ -752,8 +919,15 @@ func hashSlotsCapFor(entries int) int {
 	if entries <= 12 {
 		return minHashSlotsCap
 	}
-	needed := (entries*5 + 3) / 4
-	return 1 << bits.Len(uint(needed-1))
+	if entries > maxHashSlotsEntries {
+		panic("arena radix hash slots capacity exceeded limit")
+	}
+	needed := (uint64(entries)*5 + 3) / 4
+	capSlots := uint64(1) << bits.Len64(needed-1)
+	if capSlots > maxHashSlotsCap {
+		panic("arena radix hash slots capacity exceeded limit")
+	}
+	return int(capSlots)
 }
 
 // slotBelongsToOtherHash reports whether slot holds a live node whose 64-bit key hash
@@ -831,7 +1005,7 @@ func (c *arenaRadix[V]) nodeMapAt(keyHash uint64) uint32 {
 }
 
 func (c *arenaRadix[V]) nodeMapSet(keyHash uint64, nodeID uint32) {
-	if (c.hashCount+1)*5 > len(c.hashSlots)*4 {
+	if uint64(c.hashCount+1)*5 > uint64(len(c.hashSlots))*4 {
 		c.resizeHashSlotsLocked(hashSlotsCapFor(c.hashCount + 1))
 	}
 	idx, exists := c.findHashSlotIndex(keyHash)
@@ -840,7 +1014,7 @@ func (c *arenaRadix[V]) nodeMapSet(keyHash uint64, nodeID uint32) {
 		tag:    tag,
 		nodeID: nodeID,
 	}
-	if nodeID < uint32(len(c.nodes)) {
+	if nodeID < uint32(len(c.nodes)) && c.nodes[nodeID].hasValue() && c.hashNodeKey(nodeID) == keyHash {
 		c.nodes[nodeID].setHashTag21(tag)
 	}
 	if !exists {
@@ -859,7 +1033,7 @@ func (c *arenaRadix[V]) nodeMapLen() int {
 }
 
 func (c *arenaRadix[V]) insertNewHashSlotLocked(keyHash uint64, nodeID uint32) {
-	if (c.hashCount+1)*5 > len(c.hashSlots)*4 {
+	if uint64(c.hashCount+1)*5 > uint64(len(c.hashSlots))*4 {
 		c.resizeHashSlotsLocked(hashSlotsCapFor(c.hashCount + 1))
 	}
 	tag := arenaHashTag(keyHash)
@@ -875,6 +1049,9 @@ func (c *arenaRadix[V]) insertNewHashSlotLocked(keyHash uint64, nodeID uint32) {
 
 func (c *arenaRadix[V]) resizeHashSlotsLocked(newCap int) {
 	newCap = max(newCap, minHashSlotsCap)
+	if uint64(newCap) > maxHashSlotsCap {
+		panic("arena radix hash slots capacity exceeded limit")
+	}
 	newSlots := make([]arenaHashSlot, newCap)
 	newMask := uint32(newCap - 1)
 	for _, slot := range c.hashSlots {
@@ -922,7 +1099,7 @@ func (c *arenaRadix[V]) notifyEvict(evictQ *evictCallbackQueue[V], key string, v
 
 func (c *arenaRadix[V]) notifyReplaced(evictQ *evictCallbackQueue[V], key string, oldValue V, oldSize uint64) {
 	c.evictionsReplaced++
-	c.evictedWeightReplaced += oldSize
+	c.evictedWeightReplaced = saturatingAddUint64(c.evictedWeightReplaced, oldSize)
 	if c.onEvictValue != nil || c.onEvictEntry != nil {
 		evictQ.enqueue(key, oldValue, EvictionReasonReplaced)
 	}
@@ -1628,8 +1805,26 @@ func (c *arenaRadix[V]) hasContiguousSlackLocked() bool {
 		(c.len < c.peakEntryLen || c.deletedSinceCompact >= minChurnCompactDeletes || c.hashCount+c.collisionCount < c.len)
 }
 
+func (c *arenaRadix[V]) hasPrefixArenaSlackLocked() bool {
+	if cap(c.prefixArena) <= 4096 {
+		return false
+	}
+	if c.livePrefixBytes < len(c.prefixArena) {
+		return len(c.prefixArena)-c.livePrefixBytes >= 4096 || uint64(c.livePrefixBytes)*2 <= uint64(cap(c.prefixArena))
+	}
+	return c.deletedSinceCompact > 0 && uint64(c.livePrefixBytes)*2 <= uint64(cap(c.prefixArena))
+}
+
+func (c *arenaRadix[V]) hasInlinePrefixArenaSlackLocked() bool {
+	return c.deletedSinceCompact > 0 && cap(c.prefixArena) > 64*1024 && uint64(c.livePrefixBytes)*4 <= uint64(cap(c.prefixArena))
+}
+
 func (c *arenaRadix[V]) isDirtyLocked() bool {
-	return c.freeHead != nilNode || c.hasContiguousSlackLocked()
+	return c.freeHead != nilNode || c.hasContiguousSlackLocked() || c.hasPrefixArenaSlackLocked()
+}
+
+func (c *arenaRadix[V]) isInlineDirtyLocked() bool {
+	return c.freeHead != nilNode || c.hasContiguousSlackLocked() || c.hasInlinePrefixArenaSlackLocked()
 }
 
 func (c *arenaRadix[V]) deleteNodeFromHashSlotsFastLocked(nodeID uint32) bool {
@@ -1658,12 +1853,12 @@ func (c *arenaRadix[V]) deleteNodeFromHashSlotsFastLocked(nodeID uint32) bool {
 func (c *arenaRadix[V]) finishEraseNodeLocked(evictQ *evictCallbackQueue[V], nodeID uint32, key string, reason EvictionReason) (V, bool) {
 	deletedEntry := c.nodes[nodeID].value
 	evictedSize := c.nodes[nodeID].size
-	c.onEntryDeleted(evictedSize)
 	c.nodeMapDirty = true
 	c.currentSize -= evictedSize
 	c.nodes[nodeID].size = 0
 
 	c.remove(nodeID)
+	c.onEntryDeleted(evictedSize, c.len)
 	var zero V
 	c.nodes[nodeID].value = zero
 	c.nodes[nodeID].setHasValue(false)
@@ -1722,7 +1917,7 @@ func (c *arenaRadix[V]) clearEmptyArenaStateLocked() {
 	c.currentSize = 0
 	c.len = 0
 	c.livePrefixBytes = 0
-	c.freePrefixCount = 0
+	c.clearFreePrefixSpansLocked()
 	c.putPrefixSpan = prefixSpan{}
 	c.recyclingForPut = false
 	if !c.prefixExposed.Load() && (c.onEvictEntry == nil || len(c.prefixArena) == 0) && cap(c.prefixArena) <= 4096 && c.peakEntryLen <= minPeakSlackEntries && c.deletedSinceCompact < minChurnCompactDeletes {
@@ -1764,6 +1959,9 @@ func (c *arenaRadix[V]) shouldAutoCompactLocked(protectedNodeID uint32) bool {
 	if c.freeHead != nilNode && c.peakEntryLen > minPeakSlackEntries && len(c.nodes) > minPeakSlackEntries && c.freeCount >= 2 && uint64(c.freeCount)*slackQuarterMultiplier >= uint64(len(c.nodes)) {
 		return true
 	}
+	if c.hasInlinePrefixArenaSlackLocked() {
+		return true
+	}
 	return c.shouldAutoCompactEntryCounts(c.hasContiguousSlackLocked(), false, c.len)
 }
 
@@ -1771,10 +1969,7 @@ func (c *arenaRadix[V]) shouldAutoCompactLocked(protectedNodeID uint32) bool {
 // during foreground growth when dead prefix bytes or prefixExposed prevent in-place reuse.
 func (c *arenaRadix[V]) compactPrefixArenaLocked(extraCap int) {
 	minCap := uint64(c.livePrefixBytes) + uint64(extraCap)
-	newCap := max((c.livePrefixBytes+extraCap)*2, 64)
-	if minCap <= uint64(maxPrefixArenaBytes) && uint64(newCap) > uint64(maxPrefixArenaBytes) {
-		newCap = int(maxPrefixArenaBytes)
-	}
+	newCap := cappedPrefixArenaCap(minCap, minCap*2)
 	c.rebuildPrefixArenaWithCapLocked(newCap)
 }
 
@@ -1783,7 +1978,7 @@ func (c *arenaRadix[V]) compactPrefixArenaExactLocked() {
 	exactBytes := c.livePrefixBytes
 	if exactBytes == 0 {
 		c.prefixArena = nil
-		c.freePrefixCount = 0
+		c.clearFreePrefixSpansLocked()
 		c.putPrefixSpan = prefixSpan{}
 		c.prefixExposed.Store(false)
 		return
@@ -1794,13 +1989,10 @@ func (c *arenaRadix[V]) compactPrefixArenaExactLocked() {
 	c.rebuildPrefixArenaWithCapLocked(exactBytes)
 }
 
-// rebuildPrefixArenaWithCapLocked copies all live node prefixes into a fresh slice of capacity newCap,
-// updating each node's prefixOff and clearing prefixFlagPinned, freePrefixSpans, and prefixExposed.
-func (c *arenaRadix[V]) rebuildPrefixArenaWithCapLocked(newCap int) {
-	newArena := make([]byte, 0, newCap)
+func (c *arenaRadix[V]) copyLivePrefixesExceptLocked(newArena []byte, skipA, skipB uint32) ([]byte, int) {
 	liveBytes := 0
 	for id := range uint32(len(c.nodes)) {
-		if id != c.root && c.nodes[id].parent == nilNode {
+		if id == skipA || id == skipB || (id != c.root && c.nodes[id].parent == nilNode) {
 			continue
 		}
 		n := &c.nodes[id]
@@ -1822,11 +2014,23 @@ func (c *arenaRadix[V]) rebuildPrefixArenaWithCapLocked(newCap int) {
 		n.prefixFlags &^= prefixFlagPinned
 		liveBytes += len(p)
 	}
+	return newArena, liveBytes
+}
+
+func (c *arenaRadix[V]) installPrefixArenaLocked(newArena []byte, liveBytes int) {
 	c.prefixArena = newArena
 	c.livePrefixBytes = liveBytes
-	c.freePrefixCount = 0
+	c.clearFreePrefixSpansLocked()
 	c.putPrefixSpan = prefixSpan{}
 	c.prefixExposed.Store(false)
+}
+
+// rebuildPrefixArenaWithCapLocked copies all live node prefixes into a fresh slice of capacity newCap,
+// updating each node's prefixOff and clearing prefixFlagPinned, freePrefixSpans, and prefixExposed.
+func (c *arenaRadix[V]) rebuildPrefixArenaWithCapLocked(newCap int) {
+	newArena := make([]byte, 0, newCap)
+	newArena, liveBytes := c.copyLivePrefixesExceptLocked(newArena, nilNode, nilNode)
+	c.installPrefixArenaLocked(newArena, liveBytes)
 }
 
 func (c *arenaRadix[V]) rebuildHashSlotsLocked() {
@@ -1919,11 +2123,14 @@ func (c *arenaRadix[V]) compactHashSlotsLocked(oldToNew []uint32) {
 }
 
 func (c *arenaRadix[V]) compactContiguousLocked() bool {
-	if !c.hasContiguousSlackLocked() {
+	hasContiguousSlack := c.hasContiguousSlackLocked()
+	hasPrefixSlack := c.hasPrefixArenaSlackLocked()
+	if !hasContiguousSlack && !hasPrefixSlack {
 		return false
 	}
-	hasSliceSlack := c.deletedSinceCompact > 0 && len(c.nodes) < cap(c.nodes)
-	if !hasSliceSlack && !c.nodeMapDirty {
+	hasSliceSlack := hasContiguousSlack && c.deletedSinceCompact > 0 && len(c.nodes) < cap(c.nodes)
+	hasHashSlack := hasContiguousSlack && c.nodeMapDirty
+	if !hasSliceSlack && !hasHashSlack && !hasPrefixSlack {
 		return false
 	}
 	if hasSliceSlack {
@@ -1931,7 +2138,7 @@ func (c *arenaRadix[V]) compactContiguousLocked() bool {
 		copy(newNodes, c.nodes)
 		c.nodes = newNodes
 	}
-	if c.deletedSinceCompact > 0 && c.livePrefixBytes < cap(c.prefixArena) {
+	if hasPrefixSlack || (c.deletedSinceCompact > 0 && c.livePrefixBytes < cap(c.prefixArena)) {
 		c.compactPrefixArenaExactLocked()
 	}
 	if c.nodeMapDirty {
@@ -2141,7 +2348,7 @@ func (c *arenaRadix[V]) promoteNodeIntoHashSlotAtLocked(slotIdx, tag uint32, key
 		tag:    tag,
 		nodeID: nodeID,
 	}
-	if nodeID < uint32(len(c.nodes)) {
+	if nodeID < uint32(len(c.nodes)) && c.nodes[nodeID].hasValue() && c.hashNodeKey(nodeID) == keyHash {
 		c.nodes[nodeID].setHashTag21(tag)
 	}
 }

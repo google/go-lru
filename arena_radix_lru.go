@@ -246,7 +246,18 @@ func (c *arenaRadix[V]) checkPrefixArenaInvariants(totalPrefixBytes int) {
 		if sp.len == 0 || uint64(sp.off)+uint64(sp.len) >= uint64(len(c.prefixArena)) {
 			panic(fmt.Sprintf("arenaRadix invariant violation: invalid freePrefixSpan [%d, %d+%d) for prefixArena len %d", sp.off, sp.off, sp.len, len(c.prefixArena)))
 		}
+		for j := i + 1; j < c.freePrefixCount; j++ {
+			other := c.freePrefixSpans[j]
+			if uint64(sp.off) <= uint64(other.off)+uint64(other.len) && uint64(other.off) <= uint64(sp.off)+uint64(sp.len) {
+				panic(fmt.Sprintf("arenaRadix invariant violation: overlapping or uncoalesced freePrefixSpans [%d, %d+%d) and [%d, %d+%d)", sp.off, sp.off, sp.len, other.off, other.off, other.len))
+			}
+		}
 		freeBytes += int(sp.len)
+	}
+	for i := c.freePrefixCount; i < len(c.freePrefixSpans); i++ {
+		if c.freePrefixSpans[i] != (prefixSpan{}) {
+			panic(fmt.Sprintf("arenaRadix invariant violation: non-zero stale freePrefixSpan at unused slot %d", i))
+		}
 	}
 	if c.livePrefixBytes+freeBytes > len(c.prefixArena) {
 		panic("arenaRadix invariant violation: livePrefixBytes + freePrefixSpans exceeds prefixArena len")
@@ -345,6 +356,9 @@ func (c *arenaRadix[V]) checkHashSlotInvariants(idx int, slot arenaHashSlot) {
 	if arenaHashTag(c.hashNodeKey(id)) != slot.tag {
 		panic(fmt.Sprintf("arenaRadix invariant violation: hashSlots tag mismatch for node %d", id))
 	}
+	if c.nodes[id].hashTag21() != (slot.tag & hashTag21Mask) {
+		panic(fmt.Sprintf("arenaRadix invariant violation: node %d hashTag21 %#x != slot tag low21 %#x", id, c.nodes[id].hashTag21(), slot.tag&hashTag21Mask))
+	}
 	for pos := slot.tag & c.hashMask; pos != uint32(idx); pos = (pos + 1) & c.hashMask {
 		if c.hashSlots[pos].tag == 0 {
 			panic(fmt.Sprintf("arenaRadix invariant violation: broken hashSlots probe chain for slot %d (empty slot at %d)", idx, pos))
@@ -353,7 +367,10 @@ func (c *arenaRadix[V]) checkHashSlotInvariants(idx int, slot arenaHashSlot) {
 }
 
 func (c *arenaRadix[V]) checkNodeMapInvariants() {
-	if len(c.hashSlots) < minHashSlotsCap || len(c.hashSlots)&(len(c.hashSlots)-1) != 0 || c.hashMask != uint32(len(c.hashSlots)-1) {
+	if len(c.hashSlots) < minHashSlotsCap ||
+		uint64(len(c.hashSlots)) > maxHashSlotsCap ||
+		len(c.hashSlots)&(len(c.hashSlots)-1) != 0 ||
+		uint64(c.hashMask) != uint64(len(c.hashSlots))-1 {
 		panic("arenaRadix invariant violation: invalid hashSlots capacity or mask")
 	}
 	actualCount := 0
@@ -546,7 +563,7 @@ func (c *arenaRadix[V]) finishMutationReclaimLocked(evictQ *evictCallbackQueue[V
 	evictedByPressure := c.maybeReclaimUnderPressureLocked(evictQ, pressure, protectedID)
 	evictedValues = appendEvicted(evictedValues, evictedByPressure)
 	netByteReduced := c.currentSize < sizeBefore
-	if c.shouldCompactAfterMutation(reclaimedPre, netByteReduced, c.isDirtyLocked(), pressure) {
+	if c.shouldCompactAfterMutation(reclaimedPre, netByteReduced, c.isInlineDirtyLocked(), pressure) {
 		if c.compactDataStructuresLocked() && !compactedPre {
 			c.recordCompactionByPressure(pressure)
 		}
@@ -585,6 +602,12 @@ func (c *arenaRadix[V]) updateExistingOnPutLocked(evictQ *evictCallbackQueue[V],
 	return evictedValues, reclaimedPrePut
 }
 
+func (c *arenaRadix[V]) needsPhysicalCapacityEvictLocked(keyLen int) bool {
+	return c.len >= maxHashSlotsEntries ||
+		uint64(len(c.nodes))-uint64(c.freeCount)+2 > uint64(foregroundNoProtect) ||
+		uint64(c.livePrefixBytes)+uint64(keyLen) > maxPrefixPreInsertLimit
+}
+
 // needsPreInsertEvictOrReclaimLocked reports whether a new-key Put may require pre-insert
 // eviction or empty/single-survivor reclamation before inserting into the radix tree.
 // When it returns false, evictAndReclaimPrePutLocked is guaranteed to be a no-op.
@@ -593,8 +616,7 @@ func (c *arenaRadix[V]) needsPreInsertEvictOrReclaimLocked(keyLen int, valueSize
 		valueSize == 0 ||
 		c.len <= 1 ||
 		c.zeroSizeCount > 0 ||
-		uint64(len(c.nodes))-uint64(c.freeCount)+2 > uint64(foregroundNoProtect) ||
-		uint64(c.livePrefixBytes)+uint64(keyLen)+12 > uint64(maxPrefixArenaBytes)
+		c.needsPhysicalCapacityEvictLocked(keyLen)
 }
 
 // evictAndReclaimPrePutLocked executes pre-insert physical-limit and capacity evictions
@@ -605,11 +627,12 @@ func (c *arenaRadix[V]) evictAndReclaimPrePutLocked(evictQ *evictCallbackQueue[V
 	reclaimedPrePut := false
 	compactedPrePut := false
 
-	// A single new-key insert can allocate up to 2 nodes (one routing node, one leaf)
-	// and add len(key) plus up to 12 bytes of large-prefix headers to prefixArena.
-	// If either arena has reached its physical uint32 maximum, ensure enough room exists.
-	for (uint64(len(c.nodes))-uint64(c.freeCount)+2 > uint64(foregroundNoProtect) ||
-		uint64(c.livePrefixBytes)+uint64(keyLen)+12 > uint64(maxPrefixArenaBytes)) && c.tail != nilNode {
+	// A single new-key insert can allocate up to 2 nodes (one routing node, one leaf),
+	// add 1 hashSlots entry, and add len(key) plus up to 12 bytes of large-prefix headers
+	// to prefixArena (plus maxPrefixMergeHeadroom reserved for future small+small->large
+	// merges on Delete/evictOne). If any arena structure has reached its physical maximum,
+	// ensure enough room exists.
+	for c.needsPhysicalCapacityEvictLocked(keyLen) && c.tail != nilNode {
 		if evicted, ok := c.evictOne(evictQ); ok {
 			evictedValues = append(evictedValues, evicted)
 			evictedPrePut = true
@@ -644,11 +667,21 @@ func (c *arenaRadix[V]) Put(key string, value V) ([]V, error) {
 	return c.putWithHash(key, c.hashKey(key), value)
 }
 
-func (c *arenaRadix[V]) putWithHash(key string, keyHash uint64, value V) ([]V, error) {
-	valueSize := c.weigh(key, value)
+func (c *arenaRadix[V]) validatePutSizeAndKeyLimit(keyLen int, valueSize, maxPrefixBytes uint64) error {
 	if valueSize > c.maxSize {
 		c.putRejectedOversized.Add(1)
-		return nil, ErrInvalidEntrySize
+		return ErrInvalidEntrySize
+	}
+	if keyLen < 0 || uint64(keyLen)+4 > maxPrefixBytes {
+		panic("arena radix prefix capacity exceeded limit")
+	}
+	return nil
+}
+
+func (c *arenaRadix[V]) putWithHash(key string, keyHash uint64, value V) ([]V, error) {
+	valueSize := c.weigh(key, value)
+	if err := c.validatePutSizeAndKeyLimit(len(key), valueSize, uint64(maxPrefixArenaBytes)); err != nil {
+		return nil, err
 	}
 
 	var evictQ evictCallbackQueue[V]
@@ -663,6 +696,7 @@ func (c *arenaRadix[V]) putWithHash(key string, keyHash uint64, value V) ([]V, e
 	if exists {
 		evictedValues, reclaimedPrePut = c.updateExistingOnPutLocked(&evictQ, nodeID, key, keyHash, value, valueSize, sizeBefore, pressure)
 	} else {
+		prevZeroWatermark, prevLenWatermark := c.lastReclaimedZeroCount, c.lastReclaimedLen
 		if c.needsPreInsertEvictOrReclaimLocked(len(key), valueSize) {
 			c.recyclingForPut = true
 			evictedValues, reclaimedPrePut, compactedPrePut = c.evictAndReclaimPrePutLocked(&evictQ, len(key), valueSize, sizeBefore, pressure)
@@ -676,6 +710,9 @@ func (c *arenaRadix[V]) putWithHash(key string, keyHash uint64, value V) ([]V, e
 		c.putInserted++
 		c.onEntryPut(c.len, valueSize)
 		c.currentSize += valueSize
+		if valueSize == 0 && len(evictedValues) > 0 {
+			c.reconcileZeroPutWatermarksAfterEvict(prevZeroWatermark, prevLenWatermark, c.len, c.currentSize < sizeBefore)
+		}
 		if mapMiss {
 			c.insertNewHashSlotLocked(keyHash, nodeID)
 		} else {
@@ -696,7 +733,7 @@ func (c *arenaRadix[V]) putWithHash(key string, keyHash uint64, value V) ([]V, e
 }
 
 func (c *arenaRadix[V]) canSkipElevatedPutReclaimLocked(pressure float64) bool {
-	if c.isDirtyLocked() || c.zeroSizeCount > 0 || c.lastReclaimedZeroCount != 0 || c.lastReclaimedLen != 0 {
+	if c.isInlineDirtyLocked() || c.zeroSizeCount > 0 || c.lastReclaimedZeroCount != 0 || c.lastReclaimedLen != 0 {
 		return false
 	}
 	if pressure < c.options.EvictionThreshold {
@@ -848,11 +885,12 @@ func (c *arenaRadix[V]) replaceResizeOrEvictLocked(evictQ *evictCallbackQueue[V]
 		c.currentSize += sizeDelta
 		return evictedAny, false
 	}
-	if c.shouldEvictOnZeroWeightShrink(oldSize, newSize, c.maxSize) && c.tail != nodeID {
+	hadZeroCap := c.shouldEvictOnZeroWeightShrink(oldSize, newSize, c.maxSize)
+	c.onEntrySizeUpdated(oldSize, newSize)
+	if hadZeroCap && c.tail != nodeID {
 		c.evictOne(evictQ)
 		evictedAny = true
 	}
-	c.onEntrySizeUpdated(oldSize, newSize)
 	c.currentSize -= oldSize - newSize
 	return evictedAny, false
 }
@@ -921,7 +959,7 @@ func (c *arenaRadix[V]) evictAllForClearLocked(evictQ *evictCallbackQueue[V]) {
 	}
 	if c.onEvictValue == nil && c.onEvictEntry == nil {
 		c.evictionsDeleted += uint64(c.len)
-		c.evictedWeightDeleted += c.currentSize
+		c.evictedWeightDeleted = saturatingAddUint64(c.evictedWeightDeleted, c.currentSize)
 		return
 	}
 	var zero V
@@ -946,7 +984,8 @@ func (c *arenaRadix[V]) evictAllForClearLocked(evictQ *evictCallbackQueue[V]) {
 
 func (c *arenaRadix[V]) isCleanEmptyLocked() bool {
 	hadEntries := c.len > 0
-	hadDirtySlack := c.freeCount > 0 || c.nodeMapDirty || c.peakEntryLen > minPeakSlackEntries || c.deletedSinceCompact > 0 || (c.len == 0 && cap(c.nodes) > 1)
+	hadDirtySlack := c.freeCount > 0 || c.nodeMapDirty || c.peakEntryLen > minPeakSlackEntries || c.deletedSinceCompact > 0 ||
+		(c.len == 0 && (cap(c.nodes) > 1 || len(c.prefixArena) > 0 || cap(c.prefixArena) > 4096))
 	return !hadEntries && !hadDirtySlack && c.peakEntryLen == 0 && len(c.nodes) <= 1
 }
 
@@ -955,9 +994,10 @@ func (c *arenaRadix[V]) deleteAllPrefixLocked(evictQ *evictCallbackQueue[V], sam
 	if c.isCleanEmptyLocked() {
 		return
 	}
-	hadDirtySlack := c.freeCount > 0 || c.nodeMapDirty || c.peakEntryLen > minPeakSlackEntries || c.deletedSinceCompact > 0 || (c.len == 0 && cap(c.nodes) > 1)
+	hadDirtySlack := c.freeCount > 0 || c.nodeMapDirty || c.peakEntryLen > minPeakSlackEntries || c.deletedSinceCompact > 0 ||
+		(c.len == 0 && (cap(c.nodes) > 1 || len(c.prefixArena) > 0 || cap(c.prefixArena) > 4096))
 	hadReclaimable := c.currentSize > 0 || hadDirtySlack
-	c.deletedSinceCompact += c.len
+	c.deletedSinceCompact = saturatingAddInt(c.deletedSinceCompact, c.len)
 	hadCompactionSlack := c.hasEmptyDeleteSlack(len(c.nodes)-1 >= minChurnCompactDeletes)
 	c.evictAllForClearLocked(evictQ)
 	c.clearEmptyArenaStateLocked()
@@ -1074,9 +1114,9 @@ func (c *arenaRadix[V]) evictSubtreeValueNodeLocked(evictQ *evictCallbackQueue[V
 	}
 	evictedVal := c.nodes[currID].value
 	evictedSize := c.nodes[currID].size
-	c.onEntryDeleted(evictedSize)
 	c.currentSize -= evictedSize
 	c.remove(currID)
+	c.onEntryDeleted(evictedSize, c.len)
 	c.nodeMapDirty = true
 	c.nodes[currID].value = zero
 	c.nodes[currID].setHasValue(false)
@@ -1111,9 +1151,9 @@ func (c *arenaRadix[V]) evictSubtreeValueNodeFastLocked(evictQ *evictCallbackQue
 	}
 	evictedVal := c.nodes[currID].value
 	evictedSize := c.nodes[currID].size
-	c.onEntryDeleted(evictedSize)
 	c.currentSize -= evictedSize
 	c.remove(currID)
+	c.onEntryDeleted(evictedSize, c.len)
 	c.nodeMapDirty = true
 	c.nodes[currID].setHasValue(false)
 	c.notifyEvict(evictQ, "", evictedVal, evictedSize, EvictionReasonDeleted)
