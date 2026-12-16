@@ -10,6 +10,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] - 2026-12-16
+
+### Changed
+- **OpenTelemetry Submodule Dependency Update (`github.com/google/go-lru/otellru`)**:
+  - Updated `go.opentelemetry.io/otel` modules (`otel`, `otel/metric`, `otel/sdk/metric`, `otel/sdk`, `otel/trace`, `otel/log`) from `v1.46.0` to `v1.47.0` and `golang.org/x/sys` from `v0.47.0` to `v0.48.0` (#34).
+- **Strict `GOMEMLIMIT=0` Handling in `DefaultRuntimePressureFunc`**:
+  - Updated `DefaultRuntimePressureFunc(0)` to return `+Inf` (sanitized to `max(1.0, CompactionThreshold, EvictionThreshold)`) when `GOMEMLIMIT=0` instead of `0.0`, while guarding against non-`KindUint64` runtime metric samples and uint64 subtraction underflow (#35).
+
+### Fixed
+- **Core Cache Engines, 32-Bit/64-Bit Bounds & Counter Saturation**:
+  - Enforced 32-bit/64-bit physical bounds in `ArenaRadixCache` (`maxPrefixArenaBytes`, `maxPrefixMergeHeadroom`, `maxPrefixPreInsertLimit`, `maxHashSlotsCap`, `maxHashSlotsEntries`) and added single-pass prefix split/merge arena rebuilds while preserving exposed zero-copy string immutability and inline `hashTag21` bits (#35).
+  - Aligned zero-weight `Put`/`Replace` watermark reconciliation (`reconcileZeroPutWatermarksAfterEvict`, `replaceResizeOrEvictLocked`, `onEntryDeleted`) across `MapCache`, `RadixCache`, and `ArenaRadixCache` (#35).
+  - Saturated `EvictedWeight*`, `DeletedSinceCompact`, and `PeakEntryLen` counters across single-shard and `ShardedCache` aggregation to prevent counter wrap-around and preserve OpenTelemetry monotonic sum invariants (#35).
+- **Pressure Coordination, Callback Re-Entrancy & Runtime Fast-Snap Hardening**:
+  - Hardened in-hook seqlock/phase synchronization, cross-cache nested hook split resolution, abnormal-exit (`panic`/`runtime.Goexit`) fast-tag tainting and fail-closed reclamation, and Dekker pre-hook live-GID pruning (`preHookSnapWaiters`, `activeSnapSamplers`, exited/panicked sequence watermarks) (#35).
+  - Failed closed on truncated 16 MiB all-stacks dumps across lineage-map pruning sites (with `exitedSamplerPruneThreshold` backoff), required exact runtime delimiters in stack GID parsing (`parseDelimitedUint64`), triggered elided-stack in-hook recapture even when an outer hook frame is visible, and switched `hasDeepLogicalOuterStack` to zero-allocation `runtime.Callers(2, pcs[:36])` (#35).
+  - Hardened runtime struct offset discovery for 32-bit, big-endian, and `GOEXPERIMENT=staticlockranking` (including negative `sched.nmidlelocked`), refactored `goidFastSnap` to support up to 256 Ps with 32-bit unaligned fallback and pre-pin idle gating, cached `GOMAXPROCS > 256` fast-fail, and failed closed whenever `schedProcresizeWordIdx < 0` (#35).
+- **`cmd/benchcheck` CLI & Validation**:
+  - Rejected alias flag conflicts and explicit empty path flags/positional arguments (while permitting `-summary ""`), enforced strict JSON decoding (`DisallowUnknownFields`, trailing-token rejection, and target rule bound validation), reported `+Inf` for `0 -> >0` higher-is-better metric deltas, handled Go verbose benchmark headers and canonical benchmark names, and propagated write-mode `Close()` errors in `appendSummaryFile` (#35).
+
+---
+
 ## [1.2.0] - 2026-11-02
 
 ### Added
@@ -106,7 +128,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## Release & Versioning Workflow
 
-To cut a new semantic version release (e.g. `v1.2.0` and `otellru/v1.2.0`):
+To cut a new semantic version release (e.g. `v1.3.0` and `otellru/v1.3.0`):
 
 ```bash
 # 1. Verify formatting, static analysis, race-enabled test suite, and examples (root and otellru)
@@ -122,9 +144,9 @@ go test -v -run=^Example ./...
 go test -run=^$ -bench=. -benchmem -benchtime=10ms ./...
 (cd otellru && go test -run=^$ -bench=. -benchmem -benchtime=10ms ./...)
 
-# 3. Update otellru/go.mod to require github.com/google/go-lru v1.2.0 (if releasing together),
+# 3. Update otellru/go.mod to require github.com/google/go-lru v1.3.0 (if releasing together),
 #    then create and push annotated semantic version tags
-git tag -a v1.2.0 -m "Release v1.2.0"
-git tag -a otellru/v1.2.0 -m "Release otellru/v1.2.0"
+git tag -a v1.3.0 -m "Release v1.3.0"
+git tag -a otellru/v1.3.0 -m "Release otellru/v1.3.0"
 git push origin --tags
 ```
